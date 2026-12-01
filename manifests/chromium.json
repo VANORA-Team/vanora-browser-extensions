@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Vanora 浏览器共享",
+  "version": "0.1.0",
+  "description": "将选择的标签页连接到本机的 Vanora 会话。",
+  "minimum_chrome_version": "122",
+  "permissions": ["tabs", "scripting", "debugger"],
+  "host_permissions": ["http://*/*", "https://*/*"],
+  "incognito": "not_allowed",
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Vanora 浏览器共享" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src http://127.0.0.1:*"
+  }
+}

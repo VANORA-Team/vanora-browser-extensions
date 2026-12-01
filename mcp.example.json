@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "browser_use": {
+      "type": "stdio",
+      "command": "python3",
+      "args": ["/home/miwu/Code/vanora-browser-extensions/bridge/server.py"],
+      "exposure": "deferred",
+      "toolExposure": { "pair": "direct" }
+    }
+  }
+}

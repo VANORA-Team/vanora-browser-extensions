@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vanora 浏览器共享</title>
+  <link rel="stylesheet" href="popup.css">
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Vanora 浏览器共享</h1>
+    <span id="indicator" aria-hidden="true"></span>
+  </header>
+  <section id="offline" hidden>
+    <p>Vanora 将能查看和操作此标签页，以及由它新开的标签页。</p>
+    <div id="tab" dir="auto"></div>
+    <form>
+      <label for="code">会话配对码</label>
+      <input id="code" placeholder="从 Vanora 粘贴配对码" autocomplete="off" spellcheck="false" required>
+      <button id="share" type="submit">共享此标签页</button>
+    </form>
+  </section>
+  <section id="online" hidden>
+    <p id="connection"></p>
+    <button id="disconnect" type="button">停止共享</button>
+  </section>
+  <p id="message" role="status" aria-live="polite"></p>
+</body>
+</html>

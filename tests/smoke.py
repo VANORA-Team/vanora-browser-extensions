@@ -1,0 +1,327 @@
+"""Run against two real headless browsers. Requires Python 3.10+, Pillow, and websockets >= 15."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.request import build_opener, ProxyHandler
+
+from PIL import Image
+from websockets.sync.client import connect
+
+ROOT = Path(__file__).resolve().parents[1]
+HTTP = build_opener(ProxyHandler({}))
+ADDON = "vanora-browser@vanora.dev"
+UUID = "25f21380-d4d7-443f-8065-fc23624add6f"
+FIXTURE = """<!doctype html><meta charset=utf-8><title>Shared test page</title>
+<style>html{background:#0f5738}body{min-height:2400px}</style>
+<label>Search<input id=query aria-label="Search"></label>
+<button onclick="document.querySelector('#clicked').textContent='button acknowledged'">Apply</button>
+<p id=clicked></p><p id=key></p><p id=scrolled></p>
+<script>
+document.addEventListener('keydown', e => {
+  document.querySelector('#key').textContent = e.key + ' ' + document.querySelector('#query').value;
+});
+addEventListener('scroll', () => document.querySelector('#scrolled').textContent='scroll acknowledged');
+</script>"""
+PRIVATE = "<!doctype html><title>Private test page</title><style>html{background:#e41c17}</style>Private"
+REPLACEMENT = "<!doctype html><title>Replacement page</title><button>Replacement</button>"
+
+
+class Site(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = {"/shared": FIXTURE, "/private": PRIVATE, "/replacement": REPLACEMENT}.get(self.path, "")
+        self.send_response(200 if body else 404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+def until(fn, reason, timeout=15):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            value = fn()
+            if value:
+                return value
+        except (OSError, ConnectionError, TimeoutError):
+            pass
+        if time.monotonic() > deadline:
+            raise AssertionError(reason)
+        time.sleep(0.1)
+
+
+@contextmanager
+def process(args, log, **kwargs):
+    with log.open("wb") as stderr:
+        proc = subprocess.Popen(args, stderr=stderr, start_new_session=True, **kwargs)
+        try:
+            yield proc
+        except BaseException:
+            print(log.read_text(errors="replace")[-2000:], file=sys.stderr)
+            raise
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class Wire:
+    def __init__(self, ws):
+        self.ws = ws
+        self.seq = 0
+
+    def call(self, method, **params):
+        self.seq += 1
+        self.ws.send(json.dumps({"id": self.seq, "method": method, "params": params}))
+        while True:
+            msg = json.loads(self.ws.recv(timeout=20))
+            if msg.get("id") != self.seq:
+                continue
+            if "error" in msg:
+                raise AssertionError(f"{method}: {msg.get('error')} {msg.get('message', '')}")
+            return msg["result"]
+
+
+@contextmanager
+def chrome(binary, folder, profile, log):
+    port = free_port()
+    with process([binary, "--headless=new", "--no-first-run", "--disable-default-apps",
+                  f"--user-data-dir={profile}", f"--load-extension={folder}",
+                  f"--disable-extensions-except={folder}", f"--remote-debugging-port={port}",
+                  "about:blank"], log, stdout=subprocess.DEVNULL):
+        endpoint = f"http://127.0.0.1:{port}/json/list"
+
+        def targets():
+            with HTTP.open(endpoint, timeout=2) as response:
+                return json.load(response)
+
+        worker = until(lambda: next((t for t in targets() if t["type"] == "service_worker"
+                                     and t["url"].startswith("chrome-extension://")), None),
+                       "Chromium did not start the unpacked extension")
+        origin = worker["url"].split("/", 3)[:3]
+        popup = "/".join(origin) + "/popup.html"
+        page = next(t for t in targets() if t["type"] == "page")
+        with connect(page["webSocketDebuggerUrl"], proxy=None) as ws:
+            driver = Wire(ws)
+            driver.call("Page.navigate", url=popup)
+
+            def evaluate(expression):
+                result = driver.call("Runtime.evaluate", expression=expression, awaitPromise=True,
+                                     returnByValue=True)
+                if "exceptionDetails" in result:
+                    raise AssertionError(result["exceptionDetails"])
+                return result["result"].get("value")
+
+            until(lambda: evaluate("location.href") == popup, "Chromium popup did not load")
+            yield evaluate
+
+
+@contextmanager
+def firefox(binary, archive, profile, log):
+    profile.mkdir()
+    pref = json.dumps(json.dumps({ADDON: UUID}))
+    (profile / "user.js").write_text(f'user_pref("extensions.webextensions.uuids", {pref});\n')
+    port = free_port()
+    with process([binary, "--headless", "--no-remote", "--remote-allow-system-access", "--profile", str(profile),
+                  "--remote-debugging-port", str(port)], log, stdout=subprocess.DEVNULL,
+                 env={**os.environ, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "1"}):
+        def connected():
+            return connect(f"ws://127.0.0.1:{port}/session", open_timeout=2, proxy=None)
+
+        with until(connected, "Firefox BiDi did not start") as ws:
+            driver = Wire(ws)
+            driver.call("session.new", capabilities={})
+            installed = driver.call("webExtension.install", extensionData={"type": "archivePath", "path": str(archive)})
+            assert installed["extension"] == ADDON, installed
+            tab = driver.call("browsingContext.create", type="tab")["context"]
+            driver.call("browsingContext.navigate", context=tab, url=f"moz-extension://{UUID}/popup.html",
+                        wait="complete")
+
+            def evaluate(expression):
+                result = driver.call("script.evaluate", expression=f"(async () => JSON.stringify(await ({expression})))()",
+                                     target={"context": tab}, awaitPromise=True)
+                if result["type"] != "success":
+                    raise AssertionError(result)
+                return json.loads(result["result"]["value"])
+
+            yield evaluate
+
+
+class Mcp:
+    def __init__(self, proc):
+        self.proc = proc
+        self.seq = 0
+
+    def call(self, method, params, notify=False):
+        self.seq += 1
+        request = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notify:
+            request["id"] = self.seq
+        self.proc.stdin.write(json.dumps(request) + "\n")
+        self.proc.stdin.flush()
+        if not notify:
+            while line := self.proc.stdout.readline():
+                reply = json.loads(line)
+                if reply.get("id") == self.seq:
+                    assert "error" not in reply, reply
+                    return reply["result"]
+            raise AssertionError(f"Bridge closed during {method}")
+
+    def tool(self, name, **arguments):
+        return self.call("tools/call", {"name": name, "arguments": arguments})
+
+
+def text_result(response):
+    return "\n".join(item["text"] for item in response["content"] if item["type"] == "text")
+
+
+def exercise(engine, port, evaluate, mcp, idle):
+    api = "globalThis.browser ?? globalThis.chrome"
+    public = f"http://127.0.0.1:{port}/shared"
+    private = f"http://127.0.0.1:{port}/private"
+    replacement = f"http://127.0.0.1:{port}/replacement"
+
+    def extension(source):
+        return evaluate(f"(async () => {{const api = {api}; {source}}})()")
+
+    def create(url):
+        return extension(f"return (await api.tabs.create({{url:{json.dumps(url)}}})).id")
+
+    hidden = create(private)
+    shared = create(public)
+    until(lambda: extension(f"const tab = await api.tabs.get({shared}); return tab.url === {json.dumps(public)} && tab.status") == "complete",
+          "Shared tab did not load")
+    pairing = mcp.tool("pair", engine=engine)
+    assert not pairing.get("isError"), pairing
+    code = re.search(r"\b[1-9][0-9]{0,4}-[a-fA-F0-9]{32}\b", text_result(pairing)).group()
+    # The popup test page stays open as tab selection changes. Refresh its
+    # selected-tab view as opening the toolbar popup normally would.
+    extension(f"await refresh(); document.getElementById('code').value = {json.dumps(code)};"
+              "document.querySelector('form').requestSubmit(); return true")
+    def connected():
+        error = extension("return document.getElementById('message').textContent")
+        assert not error, error
+        return extension("return !document.getElementById('online').hidden")
+    until(connected, "Popup did not pair the selected tab")
+
+    def action(name, *, error=False, **params):
+        result = mcp.tool("browser", engine=engine, action=name, **params)
+        if error:
+            assert result.get("isError"), f"{name} unexpectedly succeeded"
+            return text_result(result)
+        assert not result.get("isError"), (name, text_result(result))
+        if name == "screenshot":
+            return next(item for item in result["content"] if item["type"] == "image")
+        return json.loads(text_result(result))
+
+    listing = action("tabs")
+    tabs = listing["tabs"]
+    assert [t["url"] for t in tabs] == [public], tabs
+    tab = tabs[0]["id"]
+    denied = json.loads(action("snapshot", tab_id=str(hidden), error=True))
+    assert denied["code"] == "permission_denied", denied
+
+    def snapshot():
+        return action("snapshot", tab_id=tab)["snapshot"]
+
+    observed = snapshot()
+    elements = {el["name"]: el["reference"] for el in observed["elements"]}
+    action("fill", tab_id=tab, element_ref=elements["Search"], text="test phrase")
+    action("press", tab_id=tab, key="Enter")
+    until(lambda: "Enter test phrase" in snapshot()["text"], "Fill or press did not reach the page")
+    button = next(el["reference"] for el in snapshot()["elements"] if el["name"] == "Apply")
+    action("click", tab_id=tab, element_ref=button)
+    until(lambda: "button acknowledged" in snapshot()["text"], "Click did not reach the page")
+    action("scroll", tab_id=tab, delta_x=0, delta_y=360)
+    until(lambda: "scroll acknowledged" in snapshot()["text"], "Scroll did not reach the page")
+    extension(f"await api.tabs.update({hidden}, {{active:true}}); return true")
+    shot = action("screenshot", tab_id=tab)
+    assert shot["mimeType"] == "image/png", shot["mimeType"]
+    pixels = base64.b64decode(shot["data"], validate=True)
+    assert pixels[:8] == b"\x89PNG\r\n\x1a\n" and all(struct.unpack(">II", pixels[16:24]))
+    with Image.open(io.BytesIO(pixels)) as image:
+        color = image.convert("RGB").getpixel((image.width // 2, image.height // 2))
+    assert color == (15, 87, 56), f"Expected shared tab's green background, got {color}"
+    assert extension(f"return (await api.tabs.get({hidden})).active"), "Screenshot changed active tab"
+    replaced = next(el["reference"] for el in snapshot()["elements"] if el["name"] == "Apply")
+    extension(f"await api.scripting.executeScript({{target: {{tabId:{shared}}}, func: () => {{"
+              "const b = document.querySelector('button'); b.replaceWith(b.cloneNode(true));"
+              "}}); return true")
+    assert json.loads(action("click", tab_id=tab, element_ref=replaced, error=True))["code"] == "target_changed"
+    stale = next(el["reference"] for el in snapshot()["elements"] if el["name"] == "Apply")
+    action("navigate", tab_id=tab, url=replacement)
+    until(lambda: "Replacement" in snapshot()["text"], "Navigation did not finish")
+    stale_error = json.loads(action("click", tab_id=tab, element_ref=stale, error=True))
+    assert stale_error["code"] == "target_changed", stale_error
+    opened = action("open", url=public)["tab"]["id"]
+    assert opened != tab
+    action("close", tab_id=opened)
+    assert [t["id"] for t in action("tabs")["tabs"]] == [tab]
+    if idle:
+        time.sleep(idle)
+        assert [t["id"] for t in action("tabs")["tabs"]] == [tab], "Idle browser disconnected"
+    extension("document.getElementById('disconnect').click(); return true")
+    until(lambda: extension("return document.getElementById('online').hidden"), "Popup did not disconnect")
+    assert json.loads(action("tabs", error=True))["code"] == "not_running"
+    print(f"{engine}: popup pairing and disconnect, 10 actions, tab isolation, stale references, {idle}s idle: OK", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engines", nargs="*", default=["chromium", "firefox"])
+    parser.add_argument("--idle", type=int, default=35, help="idle seconds before final probe")
+    args = parser.parse_args()
+    subprocess.run([sys.executable, ROOT / "build.py"], check=True)
+    with tempfile.TemporaryDirectory(prefix="vanora-ext-smoke-") as tmp:
+        work = Path(tmp)
+        with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with process([sys.executable, ROOT / "bridge/server.py"], work / "bridge.log",
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+                    mcp = Mcp(proc)
+                    mcp.call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                            "clientInfo": {"name": "extension-smoke", "version": "1"}})
+                    mcp.call("notifications/initialized", {}, notify=True)
+                    for engine in args.engines:
+                        driver = {"chromium": chrome, "firefox": firefox}[engine]
+                        binary = shutil.which(engine)
+                        if not binary:
+                            raise SystemExit(f"Install {engine} before running this test")
+                        package = ROOT / "dist" / ("vanora-firefox.xpi" if engine == "firefox" else engine)
+                        with driver(binary, package, work / engine, work / f"{engine}.log") as evaluate:
+                            exercise(engine, server.server_port, evaluate, mcp, args.idle)
+            finally:
+                server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

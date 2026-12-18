@@ -1,0 +1,6 @@
+{
+  "name": "Vanora 浏览器共享",
+  "version": "0.1.0",
+  "description": "将选择的标签页连接到本机的 Vanora 会话。",
+  "incognito": "not_allowed"
+}

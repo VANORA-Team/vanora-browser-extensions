@@ -141,7 +141,12 @@ def chrome(binary, folder, profile, log):
                 return result["result"].get("value")
 
             until(lambda: evaluate("location.href") == popup, "Chromium popup did not load")
-            yield evaluate
+
+            def reopen():
+                driver.call("Page.navigate", url=popup)
+                until(lambda: evaluate("location.href") == popup, "Chromium popup did not reopen")
+
+            yield evaluate, reopen
 
 
 @contextmanager
@@ -172,7 +177,12 @@ def firefox(binary, archive, profile, log):
                     raise AssertionError(result)
                 return json.loads(result["result"]["value"])
 
-            yield evaluate
+            def reopen():
+                driver.call("browsingContext.navigate", context=tab, url=f"moz-extension://{UUID}/popup.html",
+                            wait="complete")
+                until(lambda: evaluate("location.pathname") == "/popup.html", "Firefox popup did not reopen")
+
+            yield evaluate, reopen
 
 
 class Mcp:
@@ -203,7 +213,7 @@ def text_result(response):
     return "\n".join(item["text"] for item in response["content"] if item["type"] == "text")
 
 
-def exercise(engine, port, evaluate, mcp, idle):
+def exercise(engine, port, evaluate, reopen, mcp, idle):
     api = "globalThis.browser ?? globalThis.chrome"
     public = f"http://127.0.0.1:{port}/shared"
     private = f"http://127.0.0.1:{port}/private"
@@ -222,9 +232,12 @@ def exercise(engine, port, evaluate, mcp, idle):
     pairing = mcp.tool("pair", engine=engine)
     assert not pairing.get("isError"), pairing
     code = re.search(r"\b[1-9][0-9]{0,4}-[a-fA-F0-9]{32}\b", text_result(pairing)).group()
-    # The popup test page stays open as tab selection changes. Refresh its
-    # selected-tab view as opening the toolbar popup normally would.
-    extension(f"await refresh(); document.getElementById('code').value = {json.dumps(code)};"
+    # Reload the module popup as opening the toolbar normally would; module
+    # functions are not globals on window.
+    reopen()
+    until(lambda: extension("return document.getElementById('tab').textContent !== ''"),
+          "Popup did not select the shared tab")
+    extension(f"document.getElementById('code').value = {json.dumps(code)};"
               "document.querySelector('form').requestSubmit(); return true")
     def connected():
         error = extension("return document.getElementById('message').textContent")
@@ -290,7 +303,13 @@ def exercise(engine, port, evaluate, mcp, idle):
         assert [t["id"] for t in action("tabs")["tabs"]] == [tab], "Idle browser disconnected"
     extension("document.getElementById('disconnect').click(); return true")
     until(lambda: extension("return document.getElementById('online').hidden"), "Popup did not disconnect")
-    assert json.loads(action("tabs", error=True))["code"] == "not_running"
+    def retired():
+        # The popup reports disconnect before the bridge retires its token.
+        code = json.loads(action("tabs", error=True))["code"]
+        assert code in ("not_running", "disconnected"), code
+        return code == "not_running"
+
+    until(retired, "Bridge still answered after the popup disconnected")
     print(f"{engine}: popup pairing and disconnect, 10 actions, tab isolation, stale references, {idle}s idle: OK", flush=True)
 
 
@@ -317,8 +336,8 @@ def main():
                         if not binary:
                             raise SystemExit(f"Install {engine} before running this test")
                         package = ROOT / "dist" / ("vanora-firefox.xpi" if engine == "firefox" else engine)
-                        with driver(binary, package, work / engine, work / f"{engine}.log") as evaluate:
-                            exercise(engine, server.server_port, evaluate, mcp, args.idle)
+                        with driver(binary, package, work / engine, work / f"{engine}.log") as (evaluate, reopen):
+                            exercise(engine, server.server_port, evaluate, reopen, mcp, args.idle)
             finally:
                 server.shutdown()
 

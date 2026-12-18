@@ -1,6 +1,6 @@
 // The browser serializes this function into its isolated extension world.
 // All page arguments are data. DOM references stay in the originating document.
-globalThis.vanoraPageAction = function vanoraPageAction(pair, operation, argument) {
+export function pageAction(pair, operation, argument) {
   const fail = (code, message, delivery = 'not_sent') => ({error: {code, message, delivery}});
   const stale = () => fail('target_changed', 'The document or element changed. Take a new snapshot.');
   const url = new URL(location.href);
@@ -173,4 +173,4 @@ globalThis.vanoraPageAction = function vanoraPageAction(pair, operation, argumen
     (document.activeElement || target).dispatchEvent(event('keyup'));
     return {delivery: 'delivered'};
   }
-};
+}

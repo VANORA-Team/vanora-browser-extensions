@@ -1,20 +1,14 @@
-"use strict";
+import { api, toolbar, engine } from './browser.js';
+import { create } from './actions.js';
 
-if (typeof importScripts === "function") {
-  importScripts("page.js", "actions.js");
-}
-
-const api = globalThis.browser ?? chrome;
-const toolbar = api.action ?? api.browserAction;
-const engine = api.runtime.getURL("").startsWith("moz-extension:") ? "firefox" : "chromium";
 let current;
 let lastError = "";
 
-function status() {
+export function status() {
   return { ok: true, engine, phase: current?.phase ?? "idle", error: lastError };
 }
 
-function publishStatus() {
+export function publishStatus() {
   const text = current?.phase === "active" ? "ON" : "";
   void toolbar.setBadgeText({ text }).catch(() => {});
   void api.runtime.sendMessage({ type: "state", state: status() }).catch(() => {});
@@ -81,7 +75,7 @@ async function poll(session) {
   }
 }
 
-async function connect({ code, tabId }) {
+export async function connect({ code, tabId }) {
   if (current) throw new Error("此浏览器已有配对。请先断开连接。");
   const match = /^(\d{1,5})-[0-9a-f]{32}$/.exec(code);
   const port = Number(match?.[1]);
@@ -102,7 +96,7 @@ async function connect({ code, tabId }) {
     if (tab.incognito || !["https:", "http:"].includes(url.protocol) || url.username || url.password) {
       throw new Error("请在普通窗口中打开要共享的 HTTP 或 HTTPS 网页。");
     }
-    session.actions = VanoraActions.create(engine, tab);
+    session.actions = create(engine, tab);
     const registration = await post(session, "/pair", { code, engine });
     if (typeof registration.token !== "string" || !registration.token) {
       throw new Error("本地桥未返回连接凭据。");
@@ -119,18 +113,7 @@ async function connect({ code, tabId }) {
   }
 }
 
-api.runtime.onMessage.addListener((request, sender, respond) => {
-  // Only this extension's popup can grant access to a tab.
-  if (sender.id !== api.runtime.id || sender.url?.split(/[?#]/, 1)[0] !== api.runtime.getURL("popup.html")) {
-    return false;
-  }
-  if (request?.type === "connect") {
-    connect(request).then(respond, error => respond({ ok: false, error: error.message }));
-    return true;
-  }
-  if (request?.type === "disconnect" && current) end(current);
-  if (request?.type === "status" || request?.type === "disconnect") respond(status());
-  return false;
-});
 
-publishStatus();
+export function disconnect() {
+  if (current) end(current);
+}

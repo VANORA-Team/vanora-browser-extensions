@@ -1,4 +1,5 @@
-globalThis.VanoraActions = (() => {
+import { pageAction } from './page-agent.js';
+
   const fields = {
     tabs: [], open: ['url'], navigate: ['tab_id','url'], close: ['tab_id'],
     snapshot: ['tab_id'], screenshot: ['tab_id'], click: ['tab_id','element_ref'],
@@ -65,7 +66,7 @@ globalThis.VanoraActions = (() => {
     }
   }
 
-  function create(engine, initialTab) {
+  export function create(engine, initialTab) {
     const api = engine === 'firefox' ? globalThis.browser : globalThis.chrome;
     if (!['firefox','chromium'].includes(engine) || !api) throw bad('Unknown browser engine.');
     tabInfo(initialTab);
@@ -100,7 +101,7 @@ globalThis.VanoraActions = (() => {
       let results;
       try {
         results = await api.scripting.executeScript({target: {tabId: id, frameIds: [0]},
-          func: globalThis.vanoraPageAction, args: [pair, op, data]});
+          func: pageAction, args: [pair, op, data]});
       } catch {
         throw failure('target_changed', 'The web page changed or disallows extension access.', mutating ? 'unknown' : 'not_sent');
       }
@@ -262,5 +263,3 @@ globalThis.VanoraActions = (() => {
     }
     return {execute, dispose};
   }
-  return {create};
-})();

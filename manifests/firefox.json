@@ -1,11 +1,8 @@
 {
+  "$extends": "base.json",
   "manifest_version": 2,
-  "name": "Vanora 浏览器共享",
-  "version": "0.1.0",
-  "description": "将选择的标签页连接到本机的 Vanora 会话。",
   "permissions": ["tabs", "scripting", "<all_urls>"],
-  "incognito": "not_allowed",
-  "background": { "scripts": ["page.js", "actions.js", "background.js"], "persistent": true },
+  "background": { "page": "background.html", "persistent": true },
   "browser_action": { "default_popup": "popup.html", "default_title": "Vanora 浏览器共享" },
   "content_security_policy": "script-src 'self'; object-src 'none'; connect-src http://127.0.0.1:*",
   "browser_specific_settings": {

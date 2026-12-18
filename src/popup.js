@@ -1,6 +1,4 @@
-"use strict";
-
-const api = globalThis.browser ?? chrome;
+import { api } from './browser.js';
 const byId = id => document.getElementById(id);
 let selectedTabId;
 

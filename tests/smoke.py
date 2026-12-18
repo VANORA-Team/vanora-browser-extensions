@@ -323,6 +323,19 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
     delay = next(element["reference"] for element in snapshot()["elements"] if element["name"] == "Delay")
     action("click", tab_id=tab, element_ref=delay)
     assert action("wait", tab_id=tab, text="delayed text ready")["found"] is True
+    # Cancelling an observation removes its pending request at the bridge. When
+    # the page later satisfies the wait, its 409 reply must not kill the pairing.
+    cancelled = mcp.send("tools/call", {"name": "browser", "arguments": {
+        "engine": engine, "action": "wait", "tab_id": tab, "text": "late arrival"}})
+    mcp.cancel(cancelled)
+    cancelled_result = mcp.result(cancelled)
+    assert cancelled_result.get("isError"), cancelled_result
+    assert json.loads(text_result(cancelled_result))["code"] == "cancelled"
+    extension(f"await api.scripting.executeScript({{target: {{tabId:{shared}}}, func: () => {{"
+              "document.querySelector('#delayed').textContent = 'late arrival';"
+              "}}); return true")
+    time.sleep(0.6)  # Allow the next 150 ms probe to post its now-late reply.
+    assert action("tabs")["tabs"], "A late 409 reply disconnected the browser"
     extension(f"await api.tabs.update({hidden}, {{active:true}}); return true")
     shot = action("screenshot", tab_id=tab)
     assert shot["mimeType"] == "image/png", shot["mimeType"]
@@ -413,7 +426,7 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
 
     until(retired, "Bridge still answered after the popup disconnected")
     print(f"{engine}: popup pairing and disconnect, 15 actions, tab isolation, stale references, "
-          f"navigation recovery, parallel snapshots/captures, {idle}s idle: OK", flush=True)
+          f"parallel snapshots/captures, late replies, {idle}s idle: OK", flush=True)
 
 
 

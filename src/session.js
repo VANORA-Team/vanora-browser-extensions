@@ -29,7 +29,9 @@ async function post(session, path, body, options = {}) {
   if (!response.ok) {
     // Keep the status so a late reply can be discarded without tearing down a
     // healthy pairing (the bridge uses 409 for an already-finished request).
-    throw new Error("本地桥拒绝了请求（HTTP " + response.status + "）。请在 Vanora 重新配对。");
+    throw Object.assign(new Error("本地桥拒绝了请求（HTTP " + response.status + "）。请在 Vanora 重新配对。"), {
+      status: response.status,
+    });
   }
   return response.json();
 }
@@ -67,7 +69,14 @@ async function dispatch(session, command) {
     } };
   }
   if (current !== session) return;
-  await post(session, "/reply", reply);
+  try {
+    await post(session, "/reply", reply);
+  } catch (error) {
+    // The caller may have cancelled or timed out while the browser was working.
+    // Its late reply is harmless; only authentication/transport failures end the
+    // session. In particular, do not disconnect other in-flight operations.
+    if (error.status !== 409) throw error;
+  }
 }
 
 async function poll(session) {

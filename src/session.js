@@ -1,11 +1,11 @@
-import { api, toolbar, engine } from './browser.js';
-import { create } from './actions.js';
+import { api, ENGINES, engine, toolbar } from './browser.js';
+import { createActions } from './actions.js';
 
 let current;
 let lastError = "";
 
 export function status() {
-  return { ok: true, engine, phase: current?.phase ?? "idle", error: lastError };
+  return { ok: true, engine: current?.engine ?? engine, phase: current?.phase ?? "idle", error: lastError };
 }
 
 export function publishStatus() {
@@ -75,15 +75,18 @@ async function poll(session) {
   }
 }
 
-export async function connect({ code, tabId }) {
+export async function connect({ code, tabId, engine: reportedEngine }) {
   if (current) throw new Error("此浏览器已有配对。请先断开连接。");
   const match = /^(\d{1,5})-[0-9a-f]{32}$/.exec(code);
   const port = Number(match?.[1]);
   if (!(port > 0 && port <= 65535)) throw new Error("请输入 Vanora 显示的完整配对码。");
   if (!Number.isInteger(tabId)) throw new Error("请选择要共享的网页。");
+  const sessionEngine = reportedEngine ?? engine;
+  if (!ENGINES.includes(sessionEngine)) throw new Error("未知的浏览器类型。");
 
   const session = {
     phase: "connecting",
+    engine: sessionEngine,
     base: "http://127.0.0.1:" + port,
     controller: new AbortController(),
   };
@@ -96,8 +99,8 @@ export async function connect({ code, tabId }) {
     if (tab.incognito || !["https:", "http:"].includes(url.protocol) || url.username || url.password) {
       throw new Error("请在普通窗口中打开要共享的 HTTP 或 HTTPS 网页。");
     }
-    session.actions = create(engine, tab);
-    const registration = await post(session, "/pair", { code, engine });
+    session.actions = createActions(tab, sessionEngine);
+    const registration = await post(session, "/pair", { code, engine: sessionEngine });
     if (typeof registration.token !== "string" || !registration.token) {
       throw new Error("本地桥未返回连接凭据。");
     }

@@ -1,4 +1,5 @@
-import { api } from './browser.js';
+import { api, engine } from "./browser.js";
+
 const byId = id => document.getElementById(id);
 let selectedTabId;
 
@@ -35,7 +36,7 @@ document.querySelector("form").addEventListener("submit", async event => {
   byId("share").disabled = true;
   try {
     showStatus(await api.runtime.sendMessage({
-      type: "connect", code: byId("code").value.trim(), tabId: selectedTabId,
+      type: "connect", code: byId("code").value.trim(), tabId: selectedTabId, engine,
     }));
     byId("code").value = "";
   } catch (error) {

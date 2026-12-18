@@ -335,7 +335,70 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(result["result"]["isError"])
         self.assertEqual(json.loads(result["result"]["content"][0]["text"])["code"], "busy")
 
+    def test_unknown_reply_quarantines_connection_before_next_poll(self):
+        connection = self.connect()
+        original_execute = self.bridge.execute
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
 
+        def delayed_execute(*args, **kwargs):
+            entered.set()
+            if not release.wait(2):
+                raise AssertionError("timed out waiting to release the worker")
+            return original_execute(*args, **kwargs)
+
+        self.bridge.execute = delayed_execute
+        cancel_a = threading.Event()
+        first = self.bridge.enqueue(
+            "chromium", {"action": "click", "tab_id": "1", "element_ref": "a"},
+            order=1, cancelled=cancel_a)
+        self.bridge.enqueue(
+            "chromium", {"action": "click", "tab_id": "1", "element_ref": "b"}, order=2)
+        future = self.pool.submit(delayed_execute, "chromium", first[2].request, cancel_a,
+                                  order=1, registration=first)
+        self.assertTrue(entered.wait(1), "worker did not start")
+        try:
+            assigned = self.bridge.poll(*connection)
+            self.assertEqual(assigned["id"], first[2].id)
+            self.bridge.reply(*connection, {"id": assigned["id"], "error": {
+                "code": "target_changed", "message": "uncertain write", "delivery": "unknown"}})
+            try:
+                extra = self.bridge.poll(*connection)
+            except server.HttpError:
+                extra = {}
+            self.assertEqual(extra, {}, "an unknown reply allowed another write to dispatch")
+            self.assertNotIn("chromium", self.bridge.connections)
+        finally:
+            release.set()
+        with self.assertRaises(server.ToolError) as cm:
+            future.result(1)
+        self.assertEqual(cm.exception.details["delivery"], "unknown")
+
+    def test_wait_quota_does_not_reorder_same_tab_queue(self):
+        connection = self.connect()
+        cancel_c = threading.Event()
+        first = self.bridge.enqueue(
+            "chromium", {"action": "wait", "tab_id": "1", "text": "a"}, order=1)
+        second = self.bridge.enqueue(
+            "chromium", {"action": "wait", "tab_id": "2", "text": "b"}, order=2)
+        third = self.bridge.enqueue(
+            "chromium", {"action": "wait", "tab_id": "3", "text": "c"},
+            order=3, cancelled=cancel_c)
+        fourth = self.bridge.enqueue(
+            "chromium", {"action": "click", "tab_id": "3", "element_ref": "d"}, order=4)
+        self.assertEqual(self.bridge.poll(*connection)["id"], first[2].id)
+        self.assertEqual(self.bridge.poll(*connection)["id"], second[2].id)
+        # Both wait slots are full. The later click must not overtake the
+        # earlier queued wait on its tab, even though that wait is quota-blocked.
+        self.assertEqual(self.bridge.poll(*connection), {})
+        self.assertFalse(fourth[2].dispatched)
+        with self.bridge.condition:
+            cancel_c.set()
+            self.bridge.condition.notify_all()
+        # Once the earlier wait is terminally cancelled, the click may proceed.
+        self.assertEqual(self.bridge.poll(*connection)["id"], fourth[2].id)
+        self.assertEqual(third[2].error.details["code"], "cancelled")
 
     def test_repair_interrupts_write_and_invalidates_old_token(self):
         old = self.connect()
@@ -365,6 +428,25 @@ class BridgeTests(unittest.TestCase):
         self.check_error(undelivered, "timed_out", "not_sent")
         self.assertEqual(self.bridge.poll(*new), {})
 
+    def test_reply_deadline_retires_write_before_late_reply(self):
+        connection = self.connect()
+        registration = self.bridge.enqueue(
+            "chromium", {"action": "click", "tab_id": "2", "element_ref": "deadline"}, order=1)
+        assigned = self.bridge.poll(*connection)
+        self.assertEqual(assigned["id"], registration[2].id)
+        with self.bridge.condition:
+            registration[2].deadline = time.monotonic() - 1
+            self.bridge.condition.notify_all()
+        # No execute worker is running, so this exercises reply()'s own deadline
+        # guard and proves that its unknown result retires the connection now.
+        with self.assertRaises(server.HttpError) as cm:
+            self.bridge.reply(*connection, {"id": assigned["id"], "result": {"delivery": "delivered"}})
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual(registration[2].error.details["code"], "timed_out")
+        self.assertEqual(registration[2].error.details["delivery"], "unknown")
+        self.assertNotIn("chromium", self.bridge.connections)
+        with self.assertRaises(server.HttpError):
+            self.bridge.poll(*connection)
 
     def test_disconnect_wakes_waiting_poll_and_reports_pre_dispatch(self):
         old = self.connect()
@@ -460,6 +542,17 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaises(server.HttpError):
             self.bridge.reply(*connection, {"id": req["id"], "result": None})
         self.check_error(future, "protocol_error", "unknown")
+    def test_invalid_mutating_reply_retires_without_worker(self):
+        connection = self.connect()
+        registration = self.bridge.enqueue(
+            "chromium", {"action": "close", "tab_id": "1"}, order=1)
+        assigned = self.bridge.poll(*connection)
+        with self.assertRaises(server.HttpError) as cm:
+            self.bridge.reply(*connection, {"id": assigned["id"], "result": None})
+        self.assertEqual(cm.exception.status, 400)
+        self.assertEqual(registration[2].error.details["code"], "protocol_error")
+        self.assertEqual(registration[2].error.details["delivery"], "unknown")
+        self.assertNotIn("chromium", self.bridge.connections)
 
 
 class StdioIntegrationTests(unittest.TestCase):

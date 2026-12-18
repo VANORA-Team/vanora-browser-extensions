@@ -308,7 +308,10 @@ class Bridge:
         mistake the tab slot for free; browser APIs cannot undo that write.
         """
         pending.error = error
-        self.condition.notify_all()
+        if error.details["delivery"] == "unknown" and self.connections.get(engine) is connection:
+            self._retire(engine)
+        else:
+            self.condition.notify_all()
 
     def _queue_expired(self, pending, now):
         if pending.dispatched or pending.error is not None or pending.queue_deadline > now:
@@ -329,7 +332,20 @@ class Bridge:
             return False
         tab_id = pending.request.get("tab_id")
         if tab_id is not None:
-            return not any(item.request.get("tab_id") == tab_id for item in dispatched)
+            # waits join the same per-tab order as writes: a wait issued after a
+            # click must not inspect the page before that click has finished.
+            if any(item.request.get("tab_id") == tab_id for item in dispatched):
+                return False
+            # A quota-blocked earlier operation is still ahead in the arrival
+            # queue. Looking only at dispatched entries would let a later click
+            # overtake an earlier wait when the global wait quota is full.
+            for id_ in connection.queue:
+                if id_ == pending.id:
+                    break
+                earlier = connection.pending.get(id_)
+                if (earlier is not None and earlier.error is None and earlier.content is None
+                        and earlier.request.get("tab_id") == tab_id):
+                    return False
         return True
 
     def poll(self, engine, connection):

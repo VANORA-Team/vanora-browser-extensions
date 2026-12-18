@@ -1,4 +1,4 @@
-"""Run against two real headless browsers. Requires Python 3.10+, Pillow, and websockets >= 15."""
+"""Run against real headless browsers. Requires Python 3.10+, Pillow, and websockets >= 15."""
 
 import argparse
 import base64
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -119,43 +120,161 @@ class Wire:
             return msg["result"]
 
 
+class ExtensionLoadUnavailable(Exception):
+    """The browser does not expose the CDP unpacked-extension installer."""
+
+
+def chrome_executable(binary):
+    """Avoid branded wrapper scripts, which reset the CDP pipe descriptors."""
+    path = Path(binary)
+    if not path.is_file():
+        return binary
+    resolved = path.resolve()
+    actual = resolved.parent / "chrome"
+    if resolved.name.startswith("google-chrome") and actual.is_file():
+        return str(actual)
+    return str(resolved)
+
+
+def pipe_call(proc, id_, method, params=None):
+    """Call browser-level CDP over Chrome's null-delimited fd 3/fd 4 pipe."""
+    message = {"id": id_, "method": method, "params": params or {}}
+    proc.stdin.write(json.dumps(message).encode() + b"\0")
+    proc.stdin.flush()
+    deadline = time.monotonic() + 20
+    while True:
+        data = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
+                raise TimeoutError(f"CDP pipe timed out during {method}")
+            chunk = proc.stdout.read(1)
+            if not chunk:
+                raise ConnectionError(f"CDP pipe closed during {method}")
+            if chunk == b"\0":
+                break
+            data.extend(chunk)
+        reply = json.loads(data)
+        if reply.get("id") != id_:
+            continue  # Installation can emit target events before its reply.
+        if "error" in reply:
+            error = reply["error"]
+            text = error.get("message", str(error))
+            missing = error.get("code") == -32601 or any(
+                phrase in text.lower() for phrase in
+                ("method not available", "method not found", "unknown method", "not supported", "unavailable"))
+            if method == "Extensions.loadUnpacked" and missing:
+                raise ExtensionLoadUnavailable(text)
+            raise AssertionError(text)
+        return reply.get("result", {})
+
+
 @contextmanager
-def chrome(binary, folder, profile, log):
-    port = free_port()
+def chrome_pipe(binary, folder, profile, log, port):
+    # Branded Chrome 137+ ignores --load-extension. Newer versions provide
+    # Extensions.loadUnpacked only on the pipe transport with this explicit
+    # opt-in. Keep the HTTP port too so the rest of the driver can use /json.
+    executable = chrome_executable(binary)
+    args = [executable, "--headless=new", "--no-first-run", "--disable-default-apps",
+            f"--user-data-dir={profile}", "--remote-debugging-pipe",
+            f"--remote-debugging-port={port}", "--enable-unsafe-extension-debugging",
+            "about:blank"]
+    # Chrome reads CDP on fd 3 and writes on fd 4. Map stdin/stdout to those
+    # descriptors in the exec'd process, without a wrapper resetting them.
+    command = ["bash", "-c", 'exec 3<&0 4>&1; exec "$@"', "bash", *args]
+    with process(command, log, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                 bufsize=0) as proc:
+        result = pipe_call(proc, 1, "Extensions.loadUnpacked",
+                           {"path": str(folder.resolve())})
+        if not result.get("id"):
+            raise AssertionError(f"CDP extension installation returned no ID: {result}")
+        yield result["id"]
+
+
+@contextmanager
+def chrome_legacy(binary, folder, profile, log, port):
     with process([binary, "--headless=new", "--no-first-run", "--disable-default-apps",
                   f"--user-data-dir={profile}", f"--load-extension={folder}",
                   f"--disable-extensions-except={folder}", f"--remote-debugging-port={port}",
                   "about:blank"], log, stdout=subprocess.DEVNULL):
-        endpoint = f"http://127.0.0.1:{port}/json/list"
+        yield
 
-        def targets():
-            with HTTP.open(endpoint, timeout=2) as response:
-                return json.load(response)
 
-        worker = until(lambda: next((t for t in targets() if t["type"] == "service_worker"
-                                     and t["url"].startswith("chrome-extension://")), None),
-                       "Chromium did not start the unpacked extension")
-        origin = worker["url"].split("/", 3)[:3]
-        popup = "/".join(origin) + "/popup.html"
-        page = next(t for t in targets() if t["type"] == "page")
-        with connect(page["webSocketDebuggerUrl"], proxy=None) as ws:
-            driver = Wire(ws)
+def extension_worker_name(target):
+    expression = "(() => { try { return chrome.runtime.getManifest().name; } catch (_) { return ''; } })()"
+    with connect(target["webSocketDebuggerUrl"], proxy=None) as ws:
+        result = Wire(ws).call("Runtime.evaluate", expression=expression, returnByValue=True)
+        return result["result"].get("value", "")
+
+
+@contextmanager
+def chrome_session(port, folder, extension_id=None):
+    endpoint = f"http://127.0.0.1:{port}/json/list"
+    manifest_name = json.loads((folder / "manifest.json").read_text())["name"]
+
+    def targets():
+        with HTTP.open(endpoint, timeout=2) as response:
+            return json.load(response)
+
+    def find_worker():
+        for target in targets():
+            url = target.get("url", "")
+            if target.get("type") != "service_worker" or not url.startswith("chrome-extension://"):
+                continue
+            if extension_id:
+                if not url.startswith(f"chrome-extension://{extension_id}/"):
+                    continue
+            elif not url.endswith("/background.js"):
+                continue
+            if not extension_id:
+                # Branded builds can have several background.js workers.
+                try:
+                    if extension_worker_name(target) != manifest_name:
+                        continue
+                except (AssertionError, ConnectionError, OSError, KeyError):
+                    continue
+            return target
+        return None
+
+    worker = until(find_worker, "Chromium did not start the unpacked extension")
+    origin = worker["url"].split("/", 3)[:3]
+    popup = "/".join(origin) + "/popup.html"
+    page = until(lambda: next((t for t in targets() if t["type"] == "page"
+                               and t["url"] == "about:blank"), None),
+                 "Chromium did not start a page")
+    with connect(page["webSocketDebuggerUrl"], proxy=None) as ws:
+        driver = Wire(ws)
+        driver.call("Page.navigate", url=popup)
+
+        def evaluate(expression):
+            result = driver.call("Runtime.evaluate", expression=expression, awaitPromise=True,
+                                 returnByValue=True)
+            if "exceptionDetails" in result:
+                raise AssertionError(result["exceptionDetails"])
+            return result["result"].get("value")
+
+        until(lambda: evaluate("location.href") == popup, "Chromium popup did not load")
+
+        def reopen():
             driver.call("Page.navigate", url=popup)
+            until(lambda: evaluate("location.href") == popup, "Chromium popup did not reopen")
 
-            def evaluate(expression):
-                result = driver.call("Runtime.evaluate", expression=expression, awaitPromise=True,
-                                     returnByValue=True)
-                if "exceptionDetails" in result:
-                    raise AssertionError(result["exceptionDetails"])
-                return result["result"].get("value")
+        yield evaluate, reopen
 
-            until(lambda: evaluate("location.href") == popup, "Chromium popup did not load")
 
-            def reopen():
-                driver.call("Page.navigate", url=popup)
-                until(lambda: evaluate("location.href") == popup, "Chromium popup did not reopen")
-
-            yield evaluate, reopen
+@contextmanager
+def chrome(binary, folder, profile, log):
+    port = free_port()
+    try:
+        with chrome_pipe(binary, folder, profile, log, port) as extension_id:
+            with chrome_session(port, folder, extension_id) as session:
+                yield session
+    except ExtensionLoadUnavailable:
+        # Older Chromium/Chrome for Testing versions may not have the CDP
+        # installer; retain the original command-line path for those browsers.
+        with chrome_legacy(binary, folder, profile, log, port):
+            with chrome_session(port, folder) as session:
+                yield session
 
 
 @contextmanager
@@ -429,11 +548,12 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
           f"parallel snapshots/captures, late replies, {idle}s idle: OK", flush=True)
 
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engines", nargs="*", default=["chromium", "firefox"])
     parser.add_argument("--idle", type=int, default=35, help="idle seconds before final probe")
+    parser.add_argument("--chromium-binary", metavar="PATH", help="Chromium executable (defaults to PATH)")
+    parser.add_argument("--firefox-binary", metavar="PATH", help="Firefox executable (defaults to PATH)")
     args = parser.parse_args()
     subprocess.run([sys.executable, ROOT / "build.py"], check=True)
     with tempfile.TemporaryDirectory(prefix="vanora-ext-smoke-") as tmp:
@@ -449,7 +569,8 @@ def main():
                     mcp.call("notifications/initialized", {}, notify=True)
                     for engine in args.engines:
                         driver = {"chromium": chrome, "firefox": firefox}[engine]
-                        binary = shutil.which(engine)
+                        binary = (args.chromium_binary if engine == "chromium" else
+                                  args.firefox_binary if engine == "firefox" else None) or shutil.which(engine)
                         if not binary:
                             raise SystemExit(f"Install {engine} before running this test")
                         package = ROOT / "dist" / ("vanora-firefox.xpi" if engine == "firefox" else engine)

@@ -26,7 +26,16 @@ VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 PAIR_SECONDS = 180
 CALL_SECONDS = 30
 POLL_SECONDS = 10
+# At most eight requests are pending per browser. Six ordinary operations and
+# two tabs/control operations may be dispatched at once; the rest wait in the
+# queue. A tab has one ordinary operation in flight, and long waits have their
+# own quota so they cannot starve inspection or other tabs.
 MAX_INFLIGHT = 8
+MAX_WORK_INFLIGHT = 6
+MAX_CONTROL_INFLIGHT = 2
+MAX_WAIT_INFLIGHT = 2
+MAX_ACTIVE = 32
+QUEUE_SECONDS = 60
 MAX_INPUT = 128 * 1024
 MAX_RESULT = 256 * 1024
 # A pairing may contain 64 tabs, each with a 16 KiB URL and a Unicode title.
@@ -188,10 +197,15 @@ def output_content(action, result):
 class Pending:
     request: dict
     id: str
+    order: int | None = None
+    queue_deadline: float = 0.0
     dispatched: bool = False
     content: list | None = None
     error: ToolError | None = None
-    deadline: float = 0.0
+    # None until poll dispatches the request. Queueing time therefore never
+    # consumes the execution budget.
+    deadline: float | None = None
+    cancelled: threading.Event | None = None
 
     def uncertain(self):
         return "unknown" if self.dispatched and self.request["action"] not in OBSERVATIONS else "not_sent"
@@ -200,15 +214,17 @@ class Pending:
 class Connection:
     def __init__(self):
         self.token = secrets.token_hex(32)
-        # Requests run concurrently, so replies match on their id and the queue
-        # keeps dispatch order stable. One tab at a time is the extension's job.
+        # Requests run concurrently, so replies match on their id. The queue
+        # preserves arrival order; poll applies per-tab and per-action quotas.
         self.pending = {}
+        # Ids in MCP arrival order. Eligibility is checked independently so a
+        # blocked operation on one tab does not block other tabs or tabs/list.
         self.queue = []
 
 
 class Bridge:
     def __init__(self, *, pair_seconds=PAIR_SECONDS, call_seconds=CALL_SECONDS,
-                 poll_seconds=POLL_SECONDS):
+                 poll_seconds=POLL_SECONDS, queue_seconds=QUEUE_SECONDS):
         self.condition = threading.Condition()
         self.codes = {}
         self.connections = {}
@@ -216,6 +232,7 @@ class Bridge:
         self.pair_seconds = pair_seconds
         self.call_seconds = call_seconds
         self.poll_seconds = poll_seconds
+        self.queue_seconds = queue_seconds
 
     def issue_code(self, engine, port):
         family = FAMILIES.get(engine) if isinstance(engine, str) else None
@@ -283,17 +300,66 @@ class Bridge:
         if self.closed or self.connections.get(engine) is not connection:
             raise HttpError(401, "Browser connection ended.")
 
+    def _set_error(self, engine, connection, pending, error):
+        """Record a terminal error and quarantine uncertain writes atomically.
+
+        Every caller holds ``condition``. In particular, an unknown write must
+        retire the connection before another poll can observe the error and
+        mistake the tab slot for free; browser APIs cannot undo that write.
+        """
+        pending.error = error
+        self.condition.notify_all()
+
+    def _queue_expired(self, pending, now):
+        if pending.dispatched or pending.error is not None or pending.queue_deadline > now:
+            return False
+        pending.error = ToolError("timed_out", "Browser operation waited too long in the queue.", "not_sent")
+        self.condition.notify_all()
+        return True
+
+    def _eligible(self, connection, pending):
+        dispatched = [item for item in connection.pending.values()
+                      if item.dispatched and item.error is None and item.content is None]
+        action = pending.request["action"]
+        if action == "tabs":
+            return sum(item.request["action"] == "tabs" for item in dispatched) < MAX_CONTROL_INFLIGHT
+        if sum(item.request["action"] != "tabs" for item in dispatched) >= MAX_WORK_INFLIGHT:
+            return False
+        if action == "wait" and sum(item.request["action"] == "wait" for item in dispatched) >= MAX_WAIT_INFLIGHT:
+            return False
+        tab_id = pending.request.get("tab_id")
+        if tab_id is not None:
+            return not any(item.request.get("tab_id") == tab_id for item in dispatched)
+        return True
+
     def poll(self, engine, connection):
         deadline = time.monotonic() + self.poll_seconds
         with self.condition:
             while True:
                 self.require_current(engine, connection)
+                now = time.monotonic()
                 connection.queue[:] = [id_ for id_ in connection.queue if id_ in connection.pending]
+                for id_ in list(connection.queue):
+                    self._queue_expired(connection.pending[id_], now)
                 for id_ in connection.queue:
                     pending = connection.pending[id_]
-                    if not pending.dispatched and pending.error is None:
-                        pending.dispatched = True
-                        return {"id": id_, "request": pending.request}
+                    if pending.dispatched or pending.error is not None:
+                        continue
+                    if pending.cancelled is not None and pending.cancelled.is_set():
+                        self._set_error(engine, connection, pending, ToolError(
+                            "cancelled", "Browser operation ended before acknowledgement.",
+                            pending.uncertain()))
+                        if self.connections.get(engine) is not connection:
+                            self.require_current(engine, connection)
+                        continue
+                    if not self._eligible(connection, pending):
+                        continue
+                    pending.dispatched = True
+                    pending.deadline = now + self.call_seconds
+                    # Wake execute so it switches from the queue budget to the
+                    # freshly started execution budget immediately.
+                    self.condition.notify_all()
+                    return {"id": id_, "request": pending.request}
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {}
@@ -307,6 +373,14 @@ class Bridge:
             if (not pending or not pending.dispatched
                     or pending.content is not None or pending.error is not None):
                 raise HttpError(409, "No matching browser request.")
+            if pending.deadline is not None and pending.deadline <= time.monotonic():
+                # Do not let a reply win after the caller's execution budget has
+                # expired. The waiting execute call observes this error; the
+                # extension treats the resulting 409 as a harmless late reply.
+                self._set_error(engine, connection, pending, ToolError(
+                    "timed_out", "Browser operation ended before acknowledgement.",
+                    pending.uncertain()))
+                raise HttpError(409, "No matching browser request.")
             try:
                 if set(body) == {"id", "error"}:
                     failure = body["error"]
@@ -317,13 +391,15 @@ class Bridge:
                             or len(failure["message"]) > 2048
                             or failure.get("delivery") not in ("unknown", "delivered", "not_sent")):
                         raise ValueError("Invalid browser error.")
-                    pending.error = ToolError(failure["code"], failure["message"], failure["delivery"])
+                    self._set_error(engine, connection, pending,
+                                    ToolError(failure["code"], failure["message"], failure["delivery"]))
                 elif set(body) == {"id", "result"}:
                     pending.content = output_content(pending.request["action"], body["result"])
                 else:
                     raise ValueError("Invalid browser reply.")
             except (ValueError, RecursionError) as exc:
-                pending.error = ToolError("protocol_error", str(exc), pending.uncertain())
+                self._set_error(engine, connection, pending,
+                                ToolError("protocol_error", str(exc), pending.uncertain()))
                 raise HttpError(400, "Invalid browser reply.") from None
             finally:
                 self.condition.notify_all()
@@ -335,24 +411,51 @@ class Bridge:
             self._retire(engine)
         return {}
 
-    def execute(self, engine, request, cancelled):
+    def enqueue(self, engine, request, order=None, cancelled=None):
+        """Register a request before its worker starts waiting for a reply.
+
+        The stdio loop calls this synchronously in arrival order. Keeping
+        registration separate from the wait is what prevents a later worker from
+        winning the race and dispatching ahead of an earlier MCP request.
+        """
         with self.condition:
             connection = self.connections.get(engine)
             if not connection:
                 raise ToolError("not_running", "Pair the browser extension first.")
             if len(connection.pending) >= MAX_INFLIGHT:
-                raise ToolError("busy", "Too many operations are already running for this browser.")
-            pending = Pending(request, secrets.token_hex(16),
-                              deadline=time.monotonic() + self.call_seconds)
+                raise ToolError("busy", "Too many operations are already pending for this browser.")
+            now = time.monotonic()
+            pending = Pending(request, secrets.token_hex(16), order=order,
+                              queue_deadline=now + self.queue_seconds, cancelled=cancelled)
             connection.pending[pending.id] = pending
             connection.queue.append(pending.id)
+            if order is not None:
+                connection.queue.sort(key=lambda id_: (
+                    connection.pending[id_].order is None,
+                    connection.pending[id_].order if connection.pending[id_].order is not None else 0))
             self.condition.notify_all()
+            return engine, connection, pending
+
+    def execute(self, engine, request, cancelled, order=None, registration=None):
+        if registration is None:
+            registration = self.enqueue(engine, request, order=order, cancelled=cancelled)
+        engine, connection, pending = registration
+        with self.condition:
             try:
+                cancel_event = pending.cancelled if pending.cancelled is not None else cancelled
                 while pending.error is None and pending.content is None:
-                    remaining = pending.deadline - time.monotonic()
-                    if cancelled.is_set() or remaining <= 0:
-                        code = "cancelled" if cancelled.is_set() else "timed_out"
-                        pending.error = ToolError(code, "Browser operation ended before acknowledgement.", pending.uncertain())
+                    now = time.monotonic()
+                    if cancel_event.is_set():
+                        self._set_error(engine, connection, pending, ToolError(
+                            "cancelled", "Browser operation ended before acknowledgement.",
+                            pending.uncertain()))
+                        break
+                    budget = pending.deadline if pending.dispatched else pending.queue_deadline
+                    remaining = budget - now
+                    if remaining <= 0:
+                        self._set_error(engine, connection, pending, ToolError(
+                            "timed_out", "Browser operation ended before acknowledgement.",
+                            pending.uncertain()))
                         break
                     self.condition.wait(remaining)
                 if pending.error:
@@ -436,7 +539,7 @@ def rpc_error(code, message):
     return {"error": {"code": code, "message": message}}
 
 
-def route(bridge, port, message, cancelled):
+def route(bridge, port, message, cancelled, order=None, registration=None):
     method = message.get("method")
     params = message.get("params", {})
     if not isinstance(params, dict):
@@ -464,8 +567,14 @@ def route(bridge, port, message, cancelled):
                 raise invalid_input()
             content = [{"type": "text", "text": encode({"browsers": bridge.paired()})}]
         elif name == "browser":
-            engine, request = browser_request(args)
-            content = bridge.execute(engine, request, cancelled)
+            if isinstance(registration, ToolError):
+                raise registration
+            if registration is None:
+                engine, request = browser_request(args)
+            else:
+                engine, _, pending = registration
+                request = pending.request
+            content = bridge.execute(engine, request, cancelled, order=order, registration=registration)
         else:
             return rpc_error(-32602, "Unknown tool.")
         return {"result": {"content": content}}
@@ -488,16 +597,36 @@ def main():
             sys.stdout.write(encode({"jsonrpc": "2.0", "id": id_, **response}) + "\n")
             sys.stdout.flush()
 
-    def run(message, cancelled):
+    def run(message, cancelled, order, registration):
         id_ = message["id"]
         try:
-            response = route(bridge, server.server_port, message, cancelled)
+            response = route(bridge, server.server_port, message, cancelled,
+                             order=order, registration=registration)
             write(id_, response)
         finally:
             with active_lock:
                 active.pop(id_, None)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    # active is capped at MAX_ACTIVE, so one extra worker guarantees that every
+    # accepted request gets a worker immediately. In particular, the ninth
+    # same-engine request can return busy instead of disappearing into a pool
+    # queue, and ping/pair/browsers are not starved by eight long browser calls.
+    def registration_for(message, order, cancelled):
+        if message.get("method") != "tools/call":
+            return None
+        params = message.get("params")
+        if not isinstance(params, dict) or params.get("name") != "browser":
+            return None
+        try:
+            engine, request = browser_request(params.get("arguments", {}))
+            return bridge.enqueue(engine, request, order=order, cancelled=cancelled)
+        except ToolError as exc:
+            # Preserve the arrival-time error. In particular, do not retry a
+            # busy/not_running admission in the worker after the state changed.
+            return exc
+
+    sequence = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_ACTIVE + 1) as pool:
         try:
             while line := sys.stdin.buffer.readline(MAX_INPUT + 1):
                 if len(line) > MAX_INPUT:
@@ -532,11 +661,13 @@ def main():
                     continue
                 event = threading.Event()
                 with active_lock:
-                    if id_ in active or len(active) >= 32:
+                    if id_ in active or len(active) >= MAX_ACTIVE:
                         write(id_, rpc_error(-32600, "Too many or duplicate active requests."))
                         continue
                     active[id_] = event
-                pool.submit(run, message, event)
+                sequence += 1
+                registration = registration_for(message, sequence, event)
+                pool.submit(run, message, event, sequence, registration)
         finally:
             bridge.close()
             server.shutdown()

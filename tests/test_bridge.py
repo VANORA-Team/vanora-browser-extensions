@@ -60,26 +60,98 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaises(server.HttpError):
                 self.bridge.authenticate(value)
 
-    def test_two_engines_and_exactly_one_delivery(self):
+    def test_pairing_one_chromium_browser_keeps_the_other(self):
+        edge = self.bridge.exchange({"engine": "edge", "code": self.bridge.issue_code("chromium", 4567)},
+                                    "chrome-extension://abc123")
+        chrome = self.bridge.exchange({"engine": "chromium", "code": self.bridge.issue_code("chromium", 4567)},
+                                      "chrome-extension://abc123")
+        self.assertEqual(self.bridge.authenticate("Bearer " + edge["token"])[0], "edge")
+        self.assertEqual(self.bridge.authenticate("Bearer " + chrome["token"])[0], "chromium")
+        self.assertEqual([browser["engine"] for browser in self.bridge.paired()], ["edge", "chromium"])
+
+    def test_origin_and_code_must_match_the_engine_family(self):
+        code = self.bridge.issue_code("edge", 4567)
+        for engine, origin in [("edge", "moz-extension://abc"), ("firefox", "chrome-extension://abc")]:
+            with self.assertRaises(server.HttpError):
+                self.bridge.exchange({"engine": engine, "code": code}, origin)
+        # A Chromium-family code stays redeemable by Chrome after a Firefox attempt.
+        self.assertTrue(self.bridge.exchange({"engine": "chromium", "code": code}, None)["token"])
+
+    def test_browsers_tool_lists_paired_engines(self):
+        self.connect()
+        self.connect("firefox")
+        result = server.route(self.bridge, 4567,
+                              {"method": "tools/call", "params": {"name": "browsers", "arguments": {}}},
+                              threading.Event())
+        self.assertEqual(json.loads(result["result"]["content"][0]["text"])["browsers"],
+                         [{"engine": "chromium"}, {"engine": "firefox"}])
+        for args in (None, [], {"unexpected": True}):
+            with self.subTest(args=args):
+                result = server.route(self.bridge, 4567,
+                                      {"method": "tools/call", "params": {"name": "browsers", "arguments": args}},
+                                      threading.Event())
+                self.assertTrue(result["result"]["isError"])
+                self.assertEqual(json.loads(result["result"]["content"][0]["text"])["code"], "invalid_request")
+
+    def test_action_schema_uses_action_specific_limits(self):
+        browser = next(tool for tool in server.tool_list() if tool["name"] == "browser")
+        variants = {variant["properties"]["action"]["const"]: variant
+                    for variant in browser["inputSchema"]["oneOf"]}
+        self.assertEqual(variants["wait"]["properties"]["text"]["maxLength"], 4096)
+        self.assertEqual(variants["fill"]["properties"]["text"]["maxLength"], 16384)
+        self.assertEqual(variants["click"]["properties"]["element_ref"]["maxLength"], 128)
+
+    def test_inflight_limit_reports_busy(self):
+        connection = self.connect()
+        cancelled = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=server.MAX_INFLIGHT) as pool:
+            futures = [pool.submit(self.bridge.execute, "chromium", {"action": "tabs"}, cancelled)
+                       for _ in range(server.MAX_INFLIGHT)]
+            with self.bridge.condition:
+                self.assertTrue(self.bridge.condition.wait_for(
+                    lambda: len(connection[1].pending) == server.MAX_INFLIGHT, timeout=2))
+            with self.assertRaises(server.ToolError) as cm:
+                self.bridge.execute("chromium", {"action": "tabs"}, cancelled)
+            self.assertEqual(cm.exception.details["code"], "busy")
+            for _ in range(server.MAX_INFLIGHT):
+                request = self.bridge.poll(*connection)
+                self.bridge.reply(*connection, {"id": request["id"], "result": {"tabs": []}})
+            for future in futures:
+                self.assertEqual(json.loads(future.result(1)[0]["text"]), {"tabs": []})
+
+    def test_two_engines_and_concurrent_requests(self):
         chrome = self.connect()
         firefox = self.connect("firefox")
         first = self.submit({"action": "open", "url": "https://example.org"})
         second = self.submit({"action": "tabs"}, "firefox")
+        third = self.submit({"action": "tabs"})
         request = self.bridge.poll(*chrome)
         other = self.bridge.poll(*firefox)
+        queued = self.bridge.poll(*chrome)
         self.assertEqual(request["request"]["action"], "open")
         self.assertEqual(other["request"], {"action": "tabs"})
+        self.assertEqual(queued["request"], {"action": "tabs"})
+        self.assertEqual(len({request["id"], queued["id"]}), 2)
         self.assertEqual(self.bridge.poll(*chrome), {})
-        self.check_error(self.submit({"action": "tabs"}), "busy", "not_sent")
+        # A reply only matches the request it names on the connection that carries it.
         for connection, id_ in [(firefox, request["id"]), (chrome, other["id"])]:
             with self.assertRaises(server.HttpError):
                 self.bridge.reply(*connection, {"id": id_, "result": {}})
+        self.bridge.reply(*chrome, {"id": queued["id"], "result": {"tabs": []}})
         self.bridge.reply(*chrome, {"id": request["id"], "result": {"tab": {"id": "18"}}})
         self.bridge.reply(*firefox, {"id": other["id"], "result": {"tabs": []}})
         self.assertEqual(json.loads(first.result(1)[0]["text"])["tab"]["id"], "18")
+        self.assertEqual(json.loads(third.result(1)[0]["text"]), {"tabs": []})
         self.assertEqual(json.loads(second.result(1)[0]["text"]), {"tabs": []})
         with self.assertRaises(server.HttpError):
             self.bridge.reply(*chrome, {"id": request["id"], "result": {}})
+
+    def test_pair_rejects_non_string_engine(self):
+        code = self.bridge.issue_code("chromium", 4567)
+        for engine in ([], {}, 1, None):
+            with self.subTest(engine=engine), self.assertRaises(server.HttpError) as cm:
+                self.bridge.exchange({"engine": engine, "code": code}, None)
+            self.assertEqual(cm.exception.status, 400)
 
     def test_repair_interrupts_write_and_invalidates_old_token(self):
         old = self.connect()
@@ -117,7 +189,7 @@ class BridgeTests(unittest.TestCase):
         new = self.connect()
         future = self.submit({"action": "close", "tab_id": "1"})
         with self.bridge.condition:
-            self.assertTrue(self.bridge.condition.wait_for(lambda: new[1].pending is not None, timeout=1))
+            self.assertTrue(self.bridge.condition.wait_for(lambda: bool(new[1].pending), timeout=1))
         self.bridge.disconnect(*new)
         self.check_error(future, "disconnected", "not_sent")
 
@@ -130,6 +202,12 @@ class BridgeTests(unittest.TestCase):
             {"engine": "firefox", "action": "scroll", "tab_id": "12", "delta_x": True, "delta_y": 0},
             {"engine": "firefox", "action": "scroll", "tab_id": "12", "delta_x": 100001, "delta_y": 0},
             {"engine": "firefox", "action": "fill", "tab_id": "3", "element_ref": "x", "text": "a" * 16385},
+            {"engine": "edge", "action": "select", "tab_id": "3", "element_ref": "x"},
+            {"engine": "chromium", "action": "click", "tab_id": "3", "element_ref": "x" * 129},
+            {"engine": "chromium", "action": "wait", "tab_id": "3", "text": ""},
+            {"engine": "chromium", "action": "wait", "tab_id": "3", "text": "a" * 4097},
+            {"engine": "chromium", "action": "reload"},
+            {"engine": "chromium", "action": "back", "tab_id": "3", "extra": "x"},
             *[{"engine": "firefox", "action": "open", "url": url} for url in
               ("file:///private", "https://user:p@example.net", "https://example.net:99999", "https://x/ a")],
         ]:
@@ -137,6 +215,11 @@ class BridgeTests(unittest.TestCase):
                 server.browser_request(args)
         args = {"engine": "firefox", "action": "fill", "tab_id": "9", "element_ref": "x", "text": ""}
         self.assertNotIn("engine", server.browser_request(args)[1])
+        self.assertEqual(server.browser_request({"engine": "edge", "action": "tabs"}),
+                         ("edge", {"action": "tabs"}))
+        self.assertEqual(server.browser_request(
+            {"engine": "vivaldi", "action": "select", "tab_id": "4", "element_ref": "s:1", "value": ""}),
+            ("vivaldi", {"action": "select", "tab_id": "4", "element_ref": "s:1", "value": ""}))
         png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jtxkAAAAASUVORK5CYII="
         expected = {"type": "image", "mimeType": "image/png", "data": png}
         self.assertEqual(server.output_content("screenshot", {"mimeType": "image/png", "data": png}), [expected])
@@ -218,7 +301,7 @@ class StdioIntegrationTests(unittest.TestCase):
         self.assertEqual(self.read(1)["protocolVersion"], "2025-06-18")
         self.send("notifications/initialized")
         self.send("tools/list", 2)
-        self.assertEqual([t["name"] for t in self.read(2)["tools"]], ["pair", "browser"])
+        self.assertEqual([t["name"] for t in self.read(2)["tools"]], ["pair", "browsers", "browser"])
         self.send("tools/call", 3, name="pair", arguments={"engine": "firefox"})
         code = self.read(3)["content"][0]["text"]
         self.port = int(code.split("-")[0])

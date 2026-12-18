@@ -15,11 +15,18 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-ENGINES = ("chromium", "firefox")
+ENGINES = ("chromium", "edge", "brave", "opera", "vivaldi", "firefox")
+# Every Chromium-family browser exposes the same extension APIs and reports a
+# chrome-extension: origin, so a family decides the origin scheme while the
+# engine name identifies one browser and its connection slot.
+FAMILIES = {engine: "firefox" if engine == "firefox" else "chromium" for engine in ENGINES}
+ORIGINS = {"chromium": "chrome-extension://", "firefox": "moz-extension://"}
+SERVER_VERSION = "0.1.0"
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 PAIR_SECONDS = 180
 CALL_SECONDS = 30
 POLL_SECONDS = 10
+MAX_INFLIGHT = 8
 MAX_INPUT = 128 * 1024
 MAX_RESULT = 256 * 1024
 # A pairing may contain 64 tabs, each with a 16 KiB URL and a Unicode title.
@@ -29,17 +36,21 @@ MAX_REPLY = 4 * ((MAX_PNG + 2) // 3) + 4096
 
 ACTIONS = {
     "tabs": (), "open": ("url",), "navigate": ("tab_id", "url"),
-    "close": ("tab_id",), "snapshot": ("tab_id",), "screenshot": ("tab_id",),
+    "close": ("tab_id",), "reload": ("tab_id",), "back": ("tab_id",), "forward": ("tab_id",),
+    "wait": ("tab_id", "text"),
+    "snapshot": ("tab_id",), "screenshot": ("tab_id",),
+    "select": ("tab_id", "element_ref", "value"),
     "click": ("tab_id", "element_ref"), "fill": ("tab_id", "element_ref", "text"),
     "press": ("tab_id", "key"), "scroll": ("tab_id", "delta_x", "delta_y"),
 }
-OBSERVATIONS = ("tabs", "snapshot", "screenshot")
+OBSERVATIONS = ("tabs", "snapshot", "screenshot", "wait")
 FIELDS = {
     "engine": {"type": "string", "enum": list(ENGINES)},
     "tab_id": {"type": "string", "minLength": 1, "maxLength": 128},
-    "element_ref": {"type": "string", "minLength": 1, "maxLength": 256},
+    "element_ref": {"type": "string", "minLength": 1, "maxLength": 128},
     "url": {"type": "string", "minLength": 1, "maxLength": 16384},
     "text": {"type": "string", "maxLength": 16384},
+    "value": {"type": "string", "maxLength": 4096},
     "key": {"type": "string", "minLength": 1, "maxLength": 64},
     "delta_x": {"type": "integer", "minimum": -100000, "maximum": 100000},
     "delta_y": {"type": "integer", "minimum": -100000, "maximum": 100000},
@@ -62,16 +73,25 @@ def schema(fields, required):
             "additionalProperties": False}
 
 
+def action_field(action, name):
+    spec = dict(FIELDS[name])
+    if action == "wait" and name == "text":
+        spec["maxLength"] = 4096
+    return spec
+
+
 def tool_list():
     properties = dict(FIELDS, action={"type": "string", "enum": list(ACTIONS)})
     variants = [
-        schema({**{name: FIELDS[name] for name in ("engine", *names)},
+        schema({**{name: action_field(action, name) for name in ("engine", *names)},
                 "action": {"const": action}}, ("engine", "action", *names))
         for action, names in ACTIONS.items()
     ]
     return [
         {"name": "pair", "description": "Create a one-time code for the user to paste in the chosen browser extension. Return the complete code to the user.",
          "inputSchema": schema({"engine": FIELDS["engine"]}, ["engine"])},
+        {"name": "browsers", "description": "List the browsers paired with this session and the engine names to pass to the browser tool.",
+         "inputSchema": schema({}, [])},
         {"name": "browser", "description": "Operate the paired browser. Use tab IDs and element references from this session. Inspect the page after unknown delivery before deciding whether to repeat input.",
          "inputSchema": {**schema(properties, ["engine", "action"]), "oneOf": variants}},
     ]
@@ -121,6 +141,9 @@ def browser_request(params):
                 raise invalid_input()
         elif type(value) is not int or not spec["minimum"] <= value <= spec["maximum"]:
             raise invalid_input()
+    if action == "wait" and (not params["text"] or len(params["text"]) > 4096
+                             or len(params["text"].encode("utf-8")) > 4096):
+        raise invalid_input()
     if "url" in fields:
         url = params["url"]
         try:
@@ -168,6 +191,7 @@ class Pending:
     dispatched: bool = False
     content: list | None = None
     error: ToolError | None = None
+    deadline: float = 0.0
 
     def uncertain(self):
         return "unknown" if self.dispatched and self.request["action"] not in OBSERVATIONS else "not_sent"
@@ -176,7 +200,10 @@ class Pending:
 class Connection:
     def __init__(self):
         self.token = secrets.token_hex(32)
-        self.pending = None
+        # Requests run concurrently, so replies match on their id and the queue
+        # keeps dispatch order stable. One tab at a time is the extension's job.
+        self.pending = {}
+        self.queue = []
 
 
 class Bridge:
@@ -191,26 +218,35 @@ class Bridge:
         self.poll_seconds = poll_seconds
 
     def issue_code(self, engine, port):
+        family = FAMILIES.get(engine) if isinstance(engine, str) else None
+        if family is None:
+            raise ToolError("invalid_request", "Unknown browser engine.")
         with self.condition:
             if self.closed:
                 raise ToolError("disconnected", "MCP session ended.")
             code = f"{port}-{secrets.token_hex(16)}"
-            self.codes[engine] = (code, time.monotonic() + self.pair_seconds)
+            # One code per family: any browser in it can redeem the code, and the
+            # browser reports its own name when it pairs.
+            self.codes[family] = (code, time.monotonic() + self.pair_seconds)
             return code
+
+    def paired(self):
+        with self.condition:
+            return [{"engine": engine} for engine in self.connections]
 
     def exchange(self, body, origin):
         engine, code = body.get("engine"), body.get("code")
-        if (set(body) != {"engine", "code"} or engine not in ENGINES
+        family = FAMILIES.get(engine) if isinstance(engine, str) else None
+        if (set(body) != {"engine", "code"} or family is None
                 or not isinstance(code, str) or not code.isascii()):
             raise HttpError(400, "Invalid pair request.")
-        if origin and not origin.startswith({"firefox": "moz-extension://",
-                                              "chromium": "chrome-extension://"}[engine]):
+        if origin and not origin.startswith(ORIGINS[family]):
             raise HttpError(403, "Extension origin does not match this browser.")
         with self.condition:
-            entry = self.codes.get(engine)
+            entry = self.codes.get(family)
             if self.closed or not entry or entry[1] <= time.monotonic() or not secrets.compare_digest(entry[0], code):
                 raise HttpError(403, "Invalid or expired pairing code.")
-            del self.codes[engine]
+            del self.codes[family]
             self._retire(engine)
             connection = Connection()
             self.connections[engine] = connection
@@ -218,10 +254,12 @@ class Bridge:
 
     def _retire(self, engine):
         connection = self.connections.pop(engine, None)
-        if connection and connection.pending:
-            pending = connection.pending
-            if pending.content is None and pending.error is None:
-                pending.error = ToolError("disconnected", "Browser connection closed.", pending.uncertain())
+        if connection:
+            for pending in connection.pending.values():
+                if pending.content is None and pending.error is None:
+                    pending.error = ToolError("disconnected", "Browser connection closed.", pending.uncertain())
+            connection.pending.clear()
+            connection.queue.clear()
         self.condition.notify_all()
 
     def close(self):
@@ -250,10 +288,12 @@ class Bridge:
         with self.condition:
             while True:
                 self.require_current(engine, connection)
-                pending = connection.pending
-                if pending and not pending.dispatched and pending.error is None:
-                    pending.dispatched = True
-                    return {"id": pending.id, "request": pending.request}
+                connection.queue[:] = [id_ for id_ in connection.queue if id_ in connection.pending]
+                for id_ in connection.queue:
+                    pending = connection.pending[id_]
+                    if not pending.dispatched and pending.error is None:
+                        pending.dispatched = True
+                        return {"id": id_, "request": pending.request}
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return {}
@@ -262,8 +302,9 @@ class Bridge:
     def reply(self, engine, connection, body):
         with self.condition:
             self.require_current(engine, connection)
-            pending = connection.pending
-            if (not pending or body.get("id") != pending.id or not pending.dispatched
+            id_ = body.get("id")
+            pending = connection.pending.get(id_) if isinstance(id_, str) else None
+            if (not pending or not pending.dispatched
                     or pending.content is not None or pending.error is not None):
                 raise HttpError(409, "No matching browser request.")
             try:
@@ -299,15 +340,16 @@ class Bridge:
             connection = self.connections.get(engine)
             if not connection:
                 raise ToolError("not_running", "Pair the browser extension first.")
-            if connection.pending is not None:
-                raise ToolError("busy", "Another operation is running for this browser.")
-            pending = Pending(request, secrets.token_hex(16))
-            connection.pending = pending
-            deadline = time.monotonic() + self.call_seconds
+            if len(connection.pending) >= MAX_INFLIGHT:
+                raise ToolError("busy", "Too many operations are already running for this browser.")
+            pending = Pending(request, secrets.token_hex(16),
+                              deadline=time.monotonic() + self.call_seconds)
+            connection.pending[pending.id] = pending
+            connection.queue.append(pending.id)
             self.condition.notify_all()
             try:
                 while pending.error is None and pending.content is None:
-                    remaining = deadline - time.monotonic()
+                    remaining = pending.deadline - time.monotonic()
                     if cancelled.is_set() or remaining <= 0:
                         code = "cancelled" if cancelled.is_set() else "timed_out"
                         pending.error = ToolError(code, "Browser operation ended before acknowledgement.", pending.uncertain())
@@ -320,7 +362,9 @@ class Bridge:
                     raise pending.error
                 return pending.content
             finally:
-                connection.pending = None
+                connection.pending.pop(pending.id, None)
+                if pending.id in connection.queue:
+                    connection.queue.remove(pending.id)
                 self.condition.notify_all()
 
 
@@ -401,7 +445,7 @@ def route(bridge, port, message, cancelled):
         version = params.get("protocolVersion")
         return {"result": {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
                            "capabilities": {"tools": {}},
-                           "serverInfo": {"name": "vanora-browser-extensions", "version": "0.1.0"}}}
+                           "serverInfo": {"name": "vanora-browser-extensions", "version": SERVER_VERSION}}}
     if method == "ping":
         return {"result": {}}
     if method == "tools/list":
@@ -415,6 +459,10 @@ def route(bridge, port, message, cancelled):
             if set(args) != {"engine"}:
                 raise invalid_input()
             content = [{"type": "text", "text": bridge.issue_code(engine, port)}]
+        elif name == "browsers":
+            if not isinstance(args, dict) or args:
+                raise invalid_input()
+            content = [{"type": "text", "text": encode({"browsers": bridge.paired()})}]
         elif name == "browser":
             engine, request = browser_request(args)
             content = bridge.execute(engine, request, cancelled)

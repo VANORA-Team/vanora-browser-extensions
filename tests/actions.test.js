@@ -141,6 +141,51 @@ function tick() {
   return new Promise(resolve => setImmediate(resolve));
 }
 
+test('navigate retries a destroyed execution context during the transition', async () => {
+  state.tabs.clear();
+  state.identityFailures = 0;
+  state.identityError = null;
+  state.failOnUpdate = true;
+  const actions = createActions(initialTab());
+  const result = await actions.execute({
+    action: 'navigate', tab_id: '1', url: 'https://example.test/next',
+  });
+  assert.equal(result.delivery, 'delivered');
+  assert.equal(result.tab.url, 'https://example.test/next');
+  assert.ok(state.identityCalls >= 3, 'the post-navigation identity probe was not retried');
+  actions.dispose();
+  state.failOnUpdate = false;
+});
+
+test('wait tolerates a navigation transition and probes the destination', async t => {
+  state.tabs.clear();
+  state.identityFailures = 0;
+  state.identityError = null;
+  state.probeCalls = [];
+  const actions = createActions(initialTab());
+  let probes = 0;
+  state.probeHandler = async () => {
+    probes += 1;
+    const tab = state.tabs.get(1);
+    if (probes === 1) {
+      tab.status = 'loading';
+      tab.pendingUrl = 'https://example.test/next';
+      throw new Error('Execution context was destroyed');
+    }
+    tab.status = 'complete';
+    tab.pendingUrl = undefined;
+    tab.url = 'https://example.test/next';
+    return true;
+  };
+  t.after(() => {
+    actions.dispose();
+    state.probeHandler = null;
+  });
+  const result = await actions.execute({ action: 'wait', tab_id: '1', text: 'destination ready' });
+  assert.equal(result.found, true);
+  assert.equal(probes, 2, 'wait did not retry the transient navigation failure');
+});
+
 test('wait operations on one tab are serialized', async () => {
   state.tabs.clear();
   state.identityFailures = 0;

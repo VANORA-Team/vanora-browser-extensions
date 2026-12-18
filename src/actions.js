@@ -13,6 +13,7 @@ const WAIT_SECONDS = 20;
 const DEBUGGER_MS = 10000;
 const PAGE_MS = 20000;
 const ACTIVE_MS = 2000;
+const NAVIGATION_RETRY_MS = 2000;
 // Leave headroom for the bridge's 30 second execution budget, including
 // reporter/HTTP latency. The underlying browser call cannot be cancelled, so
 // writes use unknown delivery if this outer budget wins the race.
@@ -287,23 +288,58 @@ export function createActions(initialTab, browserEngine = engine) {
   }
   async function waitForLoad(id, previous, destination) {
     const deadline = Date.now() + 12000;
+    let transientSince = null;
     while (Date.now() < deadline) {
       const tab = await readTab(id);
       if (tab.status === 'complete' && !tab.pendingUrl && tab.url !== 'about:blank') {
-        const info = tabInfo(tab);
-        const doc = await page(id, 'identity');
-        const moved = !previous || doc.identity !== previous.identity || doc.url !== previous.url;
-        if (doc.url === info.url && (moved || (destination === previous.url && new URL(destination).hash))) return info;
+        try {
+          const info = tabInfo(tab);
+          const doc = await page(id, 'identity');
+          transientSince = null;
+          const moved = !previous || doc.identity !== previous.identity || doc.url !== previous.url;
+          // Updating a tab may acknowledge the navigation while its old document still reports complete.
+          if (doc.url === info.url && (moved || (destination === previous.url && new URL(destination).hash))) return info;
+        } catch (error) {
+          if (!['target_changed', 'permission_denied'].includes(error?.code)) throw error;
+          // A navigation destroys the old execution context before the new one
+          // is ready. Retry that short window, but do not hide a stable permission
+          // failure (notably when there is no HTTP destination to recover to).
+          const canRecoverPermission = Boolean(destination) && webUrl(destination);
+          if (error?.code === 'permission_denied' && !canRecoverPermission) throw error;
+          const now = Date.now();
+          if (transientSince === null) transientSince = now;
+          if (now - transientSince >= NAVIGATION_RETRY_MS) throw error;
+        }
+      } else {
+        transientSince = null;
       }
       await new Promise(resolve => setTimeout(resolve, 60));
     }
     throw failure('timed_out', 'Navigation did not finish. Inspect the tab before retrying.', 'unknown');
   }
-
+  // Polling the document tolerates the transient failures a navigation produces
+  // so a wait can span a page change instead of reporting target_changed.
   async function waitForText(id, text) {
     const deadline = Date.now() + WAIT_SECONDS * 1000;
     for (;;) {
-      if ((await page(id, 'probe', {text})).found) return true;
+      // A closed or no-longer-shared tab is a permanent failure, not a reason
+      // to spin until the wait deadline. A navigation can still be transient.
+      if (!shared.has(String(id))) {
+        throw failure('permission_denied', 'This tab was not shared with this pairing.');
+      }
+      try {
+        if ((await page(id, 'probe', {text})).found) return true;
+      } catch (error) {
+        if (!['target_changed', 'permission_denied'].includes(error?.code)) throw error;
+        const tab = await readTab(id);
+        const transitioning = tab.status !== 'complete' || Boolean(tab.pendingUrl);
+        // A stable non-HTTP document is a real permission failure. During a
+        // navigation, however, about:blank and a temporarily unavailable frame
+        // are expected and the next probe may see the destination document.
+        if (!transitioning && (error?.code === 'permission_denied' || !webUrl(tab.url))) {
+          throw failure('permission_denied', 'Only shared, non-private HTTP(S) tabs can be used.');
+        }
+      }
       if (Date.now() >= deadline) {
         throw failure('timed_out', 'The text did not appear in time. Inspect the page before retrying.', 'not_sent');
       }
@@ -382,11 +418,11 @@ export function createActions(initialTab, browserEngine = engine) {
     let sent = false;
     try {
       const tab = await readTab(id);
-      tabInfo(tab);
       ensureActive();
 
+      // Closing a shared tab must remain possible even if the user navigated it
+      // to about:blank, a file URL, or an error page. No page injection is needed.
       if (action === 'close') {
-        await page(id, 'identity');
         sent = true;
         await api.tabs.remove(id);
         removed(id);
@@ -394,19 +430,30 @@ export function createActions(initialTab, browserEngine = engine) {
       }
 
       if (action === 'navigate') {
-        const previous = await page(id, 'identity');
+        let previous = null;
+        try {
+          tabInfo(tab);
+          previous = await page(id, 'identity');
+        } catch (error) {
+          // The destination is already validated as HTTP(S), so navigation can
+          // recover a shared tab that has left the ordinary-web origin set.
+          if (!['target_changed', 'permission_denied'].includes(error?.code)) throw error;
+        }
         sent = true;
         entry.snapshot = null;
         const destination = new URL(request.url);
-        if (destination.href === previous.url && !destination.hash) await api.tabs.reload(id);
+        if (previous && destination.href === previous.url && !destination.hash) await api.tabs.reload(id);
         else await api.tabs.update(id, {url: destination.href});
         return {tab: await waitForLoad(id, previous, destination.href), delivery: 'delivered'};
       }
 
+      // Wait is allowed to span a navigation, including transient about:blank
+      // documents. Other operations still require an ordinary HTTP(S) tab.
       if (action === 'wait') {
         return {found: await waitForText(id, request.text), delivery: 'delivered'};
       }
 
+      tabInfo(tab);
       switch (action) {
         case 'reload': {
           const previous = await page(id, 'identity');

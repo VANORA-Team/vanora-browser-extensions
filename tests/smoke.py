@@ -338,6 +338,16 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
               "}}); return true")
     assert json.loads(action("click", tab_id=tab, element_ref=replaced, error=True))["code"] == "target_changed"
     stale = next(el["reference"] for el in snapshot()["elements"] if el["name"] == "Apply")
+    action("navigate", tab_id=tab, url=replacement)
+    until(lambda: "Replacement" in snapshot()["text"], "Navigation did not finish")
+    stale_error = json.loads(action("click", tab_id=tab, element_ref=stale, error=True))
+    assert stale_error["code"] == "target_changed", stale_error
+    action("back", tab_id=tab)
+    until(lambda: "Shared test page" in snapshot()["tab"]["title"], "Back did not return to the previous page")
+    action("forward", tab_id=tab)
+    until(lambda: "Replacement" in snapshot()["text"], "Forward did not reach the next page")
+    action("reload", tab_id=tab)
+    until(lambda: "Replacement" in snapshot()["text"], "Reload did not finish")
     opened = action("open", url=public)["tab"]["id"]
     assert opened != tab
     # Long waits have a separate dispatch quota. A control request must not
@@ -379,6 +389,14 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
     first, second = mcp.result(left), mcp.result(right)
     assert json.loads(text_result(first))["snapshot"]["tab"]["id"] == tab
     assert json.loads(text_result(second))["snapshot"]["tab"]["id"] == opened
+    # Navigation and close still work after a shared tab leaves HTTP(S).
+    extension(f"await api.tabs.update({opened}, {{url:'about:blank'}}); return true")
+    until(lambda: extension(f"return (await api.tabs.get({opened})).url") == "about:blank",
+          "Tab did not leave HTTP")
+    action("navigate", tab_id=opened, url=public)
+    extension(f"await api.tabs.update({opened}, {{url:'about:blank'}}); return true")
+    until(lambda: extension(f"return (await api.tabs.get({opened})).url") == "about:blank",
+          "Tab did not leave HTTP again")
     action("close", tab_id=opened)
     assert [t["id"] for t in action("tabs")["tabs"]] == [tab]
     if idle:
@@ -394,8 +412,8 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
         return code == "not_running"
 
     until(retired, "Bridge still answered after the popup disconnected")
-    print(f"{engine}: popup pairing and disconnect, expanded actions, tab isolation, "
-          f"parallel snapshots/captures, {idle}s idle: OK", flush=True)
+    print(f"{engine}: popup pairing and disconnect, 15 actions, tab isolation, stale references, "
+          f"navigation recovery, parallel snapshots/captures, {idle}s idle: OK", flush=True)
 
 
 

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -124,6 +125,11 @@ class ExtensionLoadUnavailable(Exception):
     """The browser does not expose the CDP unpacked-extension installer."""
 
 
+def chromium_extra_args():
+    """Optional flags for disposable CI runners without user namespaces."""
+    return shlex.split(os.environ.get("VANORA_SMOKE_CHROMIUM_ARGS", ""))
+
+
 def chrome_executable(binary):
     """Avoid branded wrapper scripts, which reset the CDP pipe descriptors."""
     path = Path(binary)
@@ -175,7 +181,7 @@ def chrome_pipe(binary, folder, profile, log, port):
     # Extensions.loadUnpacked only on the pipe transport with this explicit
     # opt-in. Keep the HTTP port too so the rest of the driver can use /json.
     executable = chrome_executable(binary)
-    args = [executable, "--headless=new", "--no-first-run", "--disable-default-apps",
+    args = [executable, *chromium_extra_args(), "--headless=new", "--no-first-run", "--disable-default-apps",
             f"--user-data-dir={profile}", "--remote-debugging-pipe",
             f"--remote-debugging-port={port}", "--enable-unsafe-extension-debugging",
             "about:blank"]
@@ -193,7 +199,7 @@ def chrome_pipe(binary, folder, profile, log, port):
 
 @contextmanager
 def chrome_legacy(binary, folder, profile, log, port):
-    with process([binary, "--headless=new", "--no-first-run", "--disable-default-apps",
+    with process([binary, *chromium_extra_args(), "--headless=new", "--no-first-run", "--disable-default-apps",
                   f"--user-data-dir={profile}", f"--load-extension={folder}",
                   f"--disable-extensions-except={folder}", f"--remote-debugging-port={port}",
                   "about:blank"], log, stdout=subprocess.DEVNULL):

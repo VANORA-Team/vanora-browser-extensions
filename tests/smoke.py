@@ -360,7 +360,7 @@ def text_result(response):
     return "\n".join(item["text"] for item in response["content"] if item["type"] == "text")
 
 
-def exercise(engine, port, evaluate, reopen, mcp, idle):
+def exercise(engine, port, evaluate, reopen, mcp, idle, event_log):
     api = "globalThis.browser ?? globalThis.chrome"
     public = f"http://127.0.0.1:{port}/shared"
     private = f"http://127.0.0.1:{port}/private"
@@ -368,6 +368,28 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
 
     def extension(source):
         return evaluate(f"(async () => {{const api = {api}; {source}}})()")
+
+    # The harness log is shared by sequential engines; ignore earlier sessions.
+    try:
+        event_offset = event_log.stat().st_size
+    except FileNotFoundError:
+        event_offset = 0
+
+    def read_events():
+        try:
+            with event_log.open("rb") as stream:
+                stream.seek(event_offset)
+                lines = stream.read().decode("utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+        entries = []
+        for line in lines:
+            try:
+                entries.append(json.loads(line))
+            except json.JSONDecodeError:
+                # A concurrent append may expose only the final partial line.
+                pass
+        return entries
 
     def create(url):
         return extension(f"return (await api.tabs.create({{url:{json.dumps(url)}}})).id")
@@ -442,10 +464,26 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
     delay = next(element["reference"] for element in snapshot()["elements"] if element["name"] == "Delay")
     action("click", tab_id=tab, element_ref=delay)
     assert action("wait", tab_id=tab, text="delayed text ready")["found"] is True
-    # Cancelling an observation removes its pending request at the bridge. When
-    # the page later satisfies the wait, its 409 reply must not kill the pairing.
+    # Cancelling an observation removes its pending request at the bridge. The
+    # observability wrapper lets us wait until the extension has dispatched the
+    # wait and entered its next poll, then prove that its late reply got a 409.
     cancelled = mcp.send("tools/call", {"name": "browser", "arguments": {
         "engine": engine, "action": "wait", "tab_id": tab, "text": "late arrival"}})
+
+    def dispatched_and_followed():
+        entries = read_events()
+        for index, event in enumerate(entries):
+            request = event.get("request", {})
+            if (event.get("type") == "dispatch" and event.get("engine") == engine
+                    and isinstance(request, dict) and request.get("action") == "wait"
+                    and request.get("text") == "late arrival"
+                    and any(later.get("type") == "poll_start" and later.get("engine") == engine
+                            for later in entries[index + 1:])):
+                return event["id"]
+        return None
+
+    cancelled_command = until(dispatched_and_followed,
+                              "Cancelled wait was not dispatched to the extension")
     mcp.cancel(cancelled)
     cancelled_result = mcp.result(cancelled)
     assert cancelled_result.get("isError"), cancelled_result
@@ -453,7 +491,13 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
     extension(f"await api.scripting.executeScript({{target: {{tabId:{shared}}}, func: () => {{"
               "document.querySelector('#delayed').textContent = 'late arrival';"
               "}}); return true")
-    time.sleep(0.6)  # Allow the next 150 ms probe to post its now-late reply.
+
+    def late_reply_rejected():
+        return any(event.get("type") == "reply_error" and event.get("engine") == engine
+                   and event.get("id") == cancelled_command and event.get("status") == 409
+                   for event in read_events())
+
+    until(late_reply_rejected, "Late wait reply did not receive a 409")
     assert action("tabs")["tabs"], "A late 409 reply disconnected the browser"
     extension(f"await api.tabs.update({hidden}, {{active:true}}); return true")
     shot = action("screenshot", tab_id=tab)
@@ -561,8 +605,10 @@ def main():
         with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                with process([sys.executable, ROOT / "bridge/server.py"], work / "bridge.log",
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+                event_log = work / "events.log"
+                with process([sys.executable, ROOT / "tests/bridge_harness.py"], work / "bridge.log",
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                             env={**os.environ, "VANORA_TEST_EVENT_LOG": str(event_log)}) as proc:
                     mcp = Mcp(proc)
                     mcp.call("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
                                             "clientInfo": {"name": "extension-smoke", "version": "1"}})
@@ -575,7 +621,7 @@ def main():
                             raise SystemExit(f"Install {engine} before running this test")
                         package = ROOT / "dist" / ("vanora-firefox.xpi" if engine == "firefox" else engine)
                         with driver(binary, package, work / engine, work / f"{engine}.log") as (evaluate, reopen):
-                            exercise(engine, server.server_port, evaluate, reopen, mcp, args.idle)
+                            exercise(engine, server.server_port, evaluate, reopen, mcp, args.idle, event_log)
             finally:
                 server.shutdown()
 

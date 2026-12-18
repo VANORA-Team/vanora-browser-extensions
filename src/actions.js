@@ -10,11 +10,33 @@ const fields = {
   fill: ['tab_id', 'element_ref', 'text'], press: ['tab_id', 'key'], scroll: ['tab_id', 'delta_x', 'delta_y'],
 };
 const WAIT_SECONDS = 20;
+const DEBUGGER_MS = 10000;
+const PAGE_MS = 20000;
+const ACTIVE_MS = 2000;
+// Leave headroom for the bridge's 30 second execution budget, including
+// reporter/HTTP latency. The underlying browser call cannot be cancelled, so
+// writes use unknown delivery if this outer budget wins the race.
+const OPERATION_MS = 25000;
 
 function failure(code, message, delivery = 'not_sent') {
   return Object.assign(new Error(message), {code, delivery});
 }
 
+// Browser API promises do not all have their own timeout. Bound the operations
+// that can otherwise leave a per-tab queue pending forever. A late underlying
+// promise is still observed by Promise.race, so it cannot become an unhandled
+// rejection; writes retain conservative delivery semantics.
+async function within(promise, milliseconds, message, delivery = 'unknown') {
+  let timer;
+  const watchdog = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(failure('timed_out', message, delivery)), milliseconds);
+  });
+  try {
+    return await Promise.race([promise, watchdog]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const bad = message => failure('invalid_request', message);
 const changed = () => failure('target_changed', 'The tab or document changed. Inspect it again.');
 
@@ -130,9 +152,13 @@ export function createActions(initialTab, browserEngine = engine) {
     ensureActive();
     let results;
     try {
-      results = await api.scripting.executeScript({target: {tabId: id, frameIds: [0]},
-        func: pageAction, args: [pair, op, data]});
-    } catch {
+      results = await within(api.scripting.executeScript({target: {tabId: id, frameIds: [0]},
+        func: pageAction, args: [pair, op, data]}), PAGE_MS,
+      'The page did not answer. Inspect the tab before retrying.', mutating ? 'unknown' : 'not_sent');
+    } catch (error) {
+      if (error?.code === 'timed_out' && error.delivery) throw error;
+      // Injection can fail before or after the function runs. For a write we
+      // deliberately keep unknown: replaying it could duplicate the input.
       throw failure('target_changed', 'The web page changed or disallows extension access.', mutating ? 'unknown' : 'not_sent');
     }
     const result = results?.find(frame => frame.frameId === 0)?.result;
@@ -141,34 +167,66 @@ export function createActions(initialTab, browserEngine = engine) {
     ensureActive();
     return result;
   }
-
-  async function withDebugger(id, run) {
-    ensureActive();
-    const target = {tabId: id};
-    try { await api.debugger.attach(target, '1.3'); }
-    catch { throw failure('permission_denied', 'The debugger could not attach to this tab. Close any other debugger and retry.'); }
-    try {
-      ensureActive();
-      return await run((method, params) => {
-        ensureActive();
-        return api.debugger.sendCommand(target, method, params);
-      });
-    } finally {
-      try { await api.debugger.detach(target); } catch { /* The target may already be gone. */ }
+  // A CDP command can go silent, so every debugger operation is bounded: a
+  // stuck command must not hold this tab's queue or the pairing open. Reads may
+  // re-attach and try once more; writes keep the unknown-delivery answer.
+  async function withDebugger(id, run, { retry = false, delivery = 'unknown' } = {}) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await attachAndRun(id, run, delivery);
+      } catch (error) {
+        if (!retry || attempt > 0 || error?.code !== 'timed_out') throw error;
+      }
     }
   }
+
+  async function attachAndRun(id, run, delivery) {
+    ensureActive();
+    const target = {tabId: id};
+    let attaching;
+    try {
+      attaching = api.debugger.attach(target, '1.3');
+      await within(attaching, DEBUGGER_MS,
+        'The debugger did not attach in time. Inspect the tab before retrying.', delivery);
+    } catch (error) {
+      if (error?.code === 'timed_out') {
+        // attach cannot be cancelled. If it resolves after the watchdog, undo
+        // that late attachment so it cannot poison the next operation.
+        if (attaching) void attaching.then(() => api.debugger.detach(target)).catch(() => {});
+        throw error;
+      }
+      throw failure('permission_denied', 'The debugger could not attach to this tab. Close any other debugger and retry.');
+    }
+    try {
+      ensureActive();
+      return await within(run((method, params) => {
+        ensureActive();
+        return api.debugger.sendCommand(target, method, params);
+      }), DEBUGGER_MS, 'The debugger command did not answer. Inspect the tab before retrying.', delivery);
+    } finally {
+      // Detach is bounded too; a stuck detach must not hold the tab's queue.
+      try {
+        await within(api.debugger.detach(target), DEBUGGER_MS,
+          'The debugger did not detach in time.', 'unknown');
+      } catch { /* A closed target or a timed-out detach is already unusable. */ }
+    }
+  }
+
+  const captureChains = new Map();
 
   async function capture(id) {
     const before = await page(id, 'identity');
     let data;
     if (family === 'firefox') {
-      const image = await api.tabs.captureTab(id, {format: 'png'});
+      const image = await within(api.tabs.captureTab(id, {format: 'png'}), DEBUGGER_MS,
+        'The screenshot did not answer. Inspect the tab before retrying.', 'not_sent');
       if (image?.startsWith('data:image/png;base64,')) data = image.slice('data:image/png;base64,'.length);
     } else {
-      const shot = await withDebugger(id, send => send('Page.captureScreenshot', {
-        format: 'png', fromSurface: true, captureBeyondViewport: false,
-      }));
-      data = shot?.data;
+      // Chromium only serves a compositor capture reliably for the active tab.
+      // Serialize the whole activate/capture/restore sequence per window so two
+      // background-tab screenshots cannot undo each other's activation.
+      const tab = await readTab(id);
+      data = await serialize(`window:${tab.windowId}`, () => captureChromium(tab), captureChains);
     }
     const after = await page(id, 'identity');
     if (before.identity !== after.identity || before.url !== after.url) throw changed();
@@ -176,6 +234,42 @@ export function createActions(initialTab, browserEngine = engine) {
       throw failure('capture_failed', 'The PNG is missing or exceeds 6 MiB.');
     }
     return {mimeType: 'image/png', data};
+  }
+
+  async function captureChromium(tab) {
+    const id = tab.id;
+    const [previous] = await api.tabs.query({active: true, windowId: tab.windowId});
+    const restore = !tab.active && previous && previous.id !== id ? previous.id : null;
+    try {
+      if (!tab.active) {
+        await api.tabs.update(id, {active: true});
+        await waitUntilActive(id);
+      }
+      const shot = await withDebugger(id, send => send('Page.captureScreenshot', {
+        format: 'png', fromSurface: true, captureBeyondViewport: false,
+      }), { retry: true, delivery: 'not_sent' });
+      return shot?.data;
+    } finally {
+      if (restore !== null) {
+        try {
+          // If the user changed tabs while the capture was running, do not steal
+          // focus back. Only undo our own activation when it is still current.
+          const [currentTab] = await api.tabs.query({active: true, windowId: tab.windowId});
+          if (currentTab?.id === id) await api.tabs.update(restore, {active: true});
+        } catch { /* The tab or window may already be gone. */ }
+      }
+    }
+  }
+
+  async function waitUntilActive(id) {
+    const deadline = Date.now() + ACTIVE_MS;
+    for (;;) {
+      if ((await readTab(id)).active) return;
+      if (Date.now() >= deadline) {
+        throw failure('timed_out', 'The tab did not become active for the screenshot.', 'not_sent');
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
   }
 
   async function press(id, spec) {
@@ -235,7 +329,10 @@ export function createActions(initialTab, browserEngine = engine) {
   async function execute(request) {
     ensureActive();
     validate(request);
-    return executeRequest(request);
+    const readOnly = ['tabs', 'wait', 'snapshot', 'screenshot'].includes(request.action);
+    return within(executeRequest(request), OPERATION_MS,
+      'The browser operation did not finish in time. Inspect the tab before retrying.',
+      readOnly ? 'not_sent' : 'unknown');
   }
 
   async function executeRequest(request) {
@@ -364,6 +461,7 @@ export function createActions(initialTab, browserEngine = engine) {
     active = false;
     shared.clear();
     chains.clear();
+    captureChains.clear();
     api.tabs.onRemoved.removeListener(removed);
     api.tabs.onUpdated.removeListener(updated);
   }

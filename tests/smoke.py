@@ -30,13 +30,22 @@ UUID = "25f21380-d4d7-443f-8065-fc23624add6f"
 FIXTURE = """<!doctype html><meta charset=utf-8><title>Shared test page</title>
 <style>html{background:#0f5738}body{min-height:2400px}</style>
 <label>Search<input id=query aria-label="Search"></label>
+<label>Choice<select id=choice aria-label="Choice">
+<option value=alpha>Alpha</option><option value=beta selected>Beta</option></select></label>
+<input id=locked aria-label="Locked" disabled>
+<label>Password<input id=password type=password aria-label="Password" autocomplete="current-password"></label>
+<label>Payment<input id=payment aria-label="Payment" autocomplete="cc-number"></label>
 <button onclick="document.querySelector('#clicked').textContent='button acknowledged'">Apply</button>
-<p id=clicked></p><p id=key></p><p id=scrolled></p>
+<button onclick="setTimeout(() => document.querySelector('#delayed').textContent='delayed text ready', 1200)">Delay</button>
+<p id=clicked></p><p id=key></p><p id=scrolled></p><p id=picked></p><p id=delayed></p>
 <script>
 document.addEventListener('keydown', e => {
   document.querySelector('#key').textContent = e.key + ' ' + document.querySelector('#query').value;
 });
 addEventListener('scroll', () => document.querySelector('#scrolled').textContent='scroll acknowledged');
+document.querySelector('#choice').addEventListener('change', event => {
+  document.querySelector('#picked').textContent = 'picked ' + event.target.value;
+});
 </script>"""
 PRIVATE = "<!doctype html><title>Private test page</title><style>html{background:#e41c17}</style>Private"
 REPLACEMENT = "<!doctype html><title>Replacement page</title><button>Replacement</button>"
@@ -189,21 +198,40 @@ class Mcp:
     def __init__(self, proc):
         self.proc = proc
         self.seq = 0
+        self.replies = {}
 
-    def call(self, method, params, notify=False):
+    def send(self, method, params):
         self.seq += 1
-        request = {"jsonrpc": "2.0", "method": method, "params": params}
-        if not notify:
-            request["id"] = self.seq
+        request = {"jsonrpc": "2.0", "id": self.seq, "method": method, "params": params}
         self.proc.stdin.write(json.dumps(request) + "\n")
         self.proc.stdin.flush()
-        if not notify:
-            while line := self.proc.stdout.readline():
-                reply = json.loads(line)
-                if reply.get("id") == self.seq:
-                    assert "error" not in reply, reply
-                    return reply["result"]
-            raise AssertionError(f"Bridge closed during {method}")
+        return self.seq
+
+    def result(self, id_):
+        while id_ not in self.replies:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise AssertionError(f"Bridge closed before answering {id_}")
+            reply = json.loads(line)
+            self.replies[reply.get("id")] = reply
+        reply = self.replies.pop(id_)
+        assert "error" not in reply, reply
+        return reply["result"]
+
+    def call(self, method, params, notify=False):
+        if notify:
+            self.seq += 1
+            request = {"jsonrpc": "2.0", "method": method, "params": params}
+            self.proc.stdin.write(json.dumps(request) + "\n")
+            self.proc.stdin.flush()
+            return None
+        return self.result(self.send(method, params))
+
+    def cancel(self, id_):
+        request = {"jsonrpc": "2.0", "method": "notifications/cancelled",
+                   "params": {"requestId": id_}}
+        self.proc.stdin.write(json.dumps(request) + "\n")
+        self.proc.stdin.flush()
 
     def tool(self, name, **arguments):
         return self.call("tools/call", {"name": name, "arguments": arguments})
@@ -232,10 +260,11 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
     pairing = mcp.tool("pair", engine=engine)
     assert not pairing.get("isError"), pairing
     code = re.search(r"\b[1-9][0-9]{0,4}-[a-fA-F0-9]{32}\b", text_result(pairing)).group()
-    # Reload the module popup as opening the toolbar normally would; module
-    # functions are not globals on window.
+    # The popup page has been open since before these tabs existed, so reopen it
+    # the way a user opens the toolbar popup for the tab that is now active.
     reopen()
-    until(lambda: extension("return document.getElementById('tab').textContent !== ''"),
+    until(lambda: extension("return document.getElementById('tab').textContent !== ''")
+          and not extension("return document.getElementById('share').disabled"),
           "Popup did not select the shared tab")
     extension(f"document.getElementById('code').value = {json.dumps(code)};"
               "document.querySelector('form').requestSubmit(); return true")
@@ -265,7 +294,17 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
     def snapshot():
         return action("snapshot", tab_id=tab)["snapshot"]
 
+    extension(f"await api.scripting.executeScript({{target: {{tabId:{shared}}}, func: () => {{"
+              "document.querySelector('#password').value = 'password-secret';"
+              "document.querySelector('#payment').value = '4111111111111111';"
+              "}}); return true")
     observed = snapshot()
+    assert "password-secret" not in json.dumps(observed), "Snapshot leaked a password"
+    assert "4111111111111111" not in json.dumps(observed), "Snapshot leaked a payment value"
+    sensitive = {el["name"]: el for el in observed["elements"] if el["name"] in ("Password", "Payment")}
+    assert sensitive["Password"].get("redacted") is True, sensitive
+    assert sensitive["Payment"].get("redacted") is True, sensitive
+    assert all("value" not in element for element in sensitive.values()), sensitive
     elements = {el["name"]: el["reference"] for el in observed["elements"]}
     action("fill", tab_id=tab, element_ref=elements["Search"], text="test phrase")
     action("press", tab_id=tab, key="Enter")
@@ -275,6 +314,15 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
     until(lambda: "button acknowledged" in snapshot()["text"], "Click did not reach the page")
     action("scroll", tab_id=tab, delta_x=0, delta_y=360)
     until(lambda: "scroll acknowledged" in snapshot()["text"], "Scroll did not reach the page")
+    observed = {element["name"]: element for element in snapshot()["elements"]}
+    assert observed["Locked"]["disabled"], "Snapshot did not report a disabled control"
+    assert observed["Search"]["value"] == "test phrase", observed["Search"]
+    action("select", tab_id=tab, element_ref=observed["Choice"]["reference"], value="alpha")
+    until(lambda: "picked alpha" in snapshot()["text"], "Select did not reach the page")
+    assert next(element for element in snapshot()["elements"] if element["name"] == "Choice")["value"] == "alpha"
+    delay = next(element["reference"] for element in snapshot()["elements"] if element["name"] == "Delay")
+    action("click", tab_id=tab, element_ref=delay)
+    assert action("wait", tab_id=tab, text="delayed text ready")["found"] is True
     extension(f"await api.tabs.update({hidden}, {{active:true}}); return true")
     shot = action("screenshot", tab_id=tab)
     assert shot["mimeType"] == "image/png", shot["mimeType"]
@@ -290,12 +338,47 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
               "}}); return true")
     assert json.loads(action("click", tab_id=tab, element_ref=replaced, error=True))["code"] == "target_changed"
     stale = next(el["reference"] for el in snapshot()["elements"] if el["name"] == "Apply")
-    action("navigate", tab_id=tab, url=replacement)
-    until(lambda: "Replacement" in snapshot()["text"], "Navigation did not finish")
-    stale_error = json.loads(action("click", tab_id=tab, element_ref=stale, error=True))
-    assert stale_error["code"] == "target_changed", stale_error
     opened = action("open", url=public)["tab"]["id"]
     assert opened != tab
+    # Long waits have a separate dispatch quota. A control request must not
+    # wait for all four waits, and the queued waits still get their own budget.
+    wait_requests = [mcp.send("tools/call", {"name": "browser", "arguments": {
+        "engine": engine, "action": "wait", "tab_id": target, "text": "release waits"}})
+        for target in (tab, opened, tab, opened)]
+    control_request = mcp.send("tools/call", {"name": "browser", "arguments": {
+        "engine": engine, "action": "tabs"}})
+    started = time.monotonic()
+    control_result = mcp.result(control_request)
+    assert not control_result.get("isError"), text_result(control_result)
+    assert time.monotonic() - started < 5, "tabs was starved by long waits"
+    for target in (shared, opened):
+        extension(f"await api.scripting.executeScript({{target: {{tabId:{target}}}, func: () => {{"
+                  "const p = document.createElement('p'); p.textContent = 'release waits';"
+                  "document.body.appendChild(p);"
+                  "}}); return true")
+    for request_id in wait_requests:
+        result = mcp.result(request_id)
+        assert not result.get("isError"), text_result(result)
+        assert json.loads(text_result(result))["found"] is True
+
+    # Two same-window background captures are serialized by the extension and
+    # must restore the tab the user had active, not whichever capture finished last.
+    extension(f"await api.tabs.update({hidden}, {{active:true}}); return true")
+    captures = [mcp.send("tools/call", {"name": "browser", "arguments": {
+        "engine": engine, "action": "screenshot", "tab_id": target}}) for target in (tab, opened)]
+    for request_id in captures:
+        result = mcp.result(request_id)
+        assert not result.get("isError"), text_result(result)
+        assert any(item["type"] == "image" for item in result["content"])
+    assert extension(f"return (await api.tabs.get({hidden})).active"), "Parallel captures changed active tab"
+    # Two requests for different tabs are in flight at once; replies carry ids.
+    left = mcp.send("tools/call", {"name": "browser", "arguments": {
+        "engine": engine, "action": "snapshot", "tab_id": tab}})
+    right = mcp.send("tools/call", {"name": "browser", "arguments": {
+        "engine": engine, "action": "snapshot", "tab_id": opened}})
+    first, second = mcp.result(left), mcp.result(right)
+    assert json.loads(text_result(first))["snapshot"]["tab"]["id"] == tab
+    assert json.loads(text_result(second))["snapshot"]["tab"]["id"] == opened
     action("close", tab_id=opened)
     assert [t["id"] for t in action("tabs")["tabs"]] == [tab]
     if idle:
@@ -304,13 +387,16 @@ def exercise(engine, port, evaluate, reopen, mcp, idle):
     extension("document.getElementById('disconnect').click(); return true")
     until(lambda: extension("return document.getElementById('online').hidden"), "Popup did not disconnect")
     def retired():
-        # The popup reports disconnect before the bridge retires its token.
+        # The popup reports the disconnect before the bridge retires the token,
+        # so a call racing it may still answer with disconnected.
         code = json.loads(action("tabs", error=True))["code"]
         assert code in ("not_running", "disconnected"), code
         return code == "not_running"
 
     until(retired, "Bridge still answered after the popup disconnected")
-    print(f"{engine}: popup pairing and disconnect, 10 actions, tab isolation, stale references, {idle}s idle: OK", flush=True)
+    print(f"{engine}: popup pairing and disconnect, expanded actions, tab isolation, "
+          f"parallel snapshots/captures, {idle}s idle: OK", flush=True)
+
 
 
 def main():

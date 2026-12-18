@@ -163,7 +163,9 @@ python3 tests/smoke.py firefox --firefox-binary /usr/bin/zen-browser --idle 2
 - `--chromium-binary PATH` 和 `--firefox-binary PATH` 可显式指定要验证的二进制，例如 Google Chrome 或 Zen；结果只属于实际运行的这个二进制，不能冒充 Edge、Brave、Opera、Vivaldi 或其他浏览器的验证。smoke 串行构建并写入 `dist/`，不要并行运行多个实例。
 - 品牌 Google Chrome 137+ 可能忽略 `--load-extension`。smoke 优先通过 `--remote-debugging-pipe` 与 `--enable-unsafe-extension-debugging` 调用 CDP `Extensions.loadUnpacked`，并按返回的 extension ID 选择本项目 worker；较老浏览器不支持该 CDP 方法时回退到命令行加载。这个 opt-in 只用于临时测试 profile。
 - `npm ci`、`npm test` 与 lint 只用于开发期检查（Node 20.19+，CI 用 22），运行桥和扩展不需要 Node。
-- CI（`.github/workflows/ci.yml`）分三个 job：Python 3.10 与 3.13 上的单元与打包测试（打包测试会实际构建三个目标）、Node 22 上的 ESLint 与 JS 测试、以及在真实 Chromium 与 Firefox 上跑 `tests/smoke.py chromium firefox --idle 12` 的端到端测试。
+- CI（`.github/workflows/ci.yml`）分四个 job：Python 3.10 与 3.13 上的单元与打包测试、Node 22 上的 ESLint 与 JS 测试、真实 Chromium 与 Firefox 的端到端测试，以及独立的 `package` 成品 job。各 job 均有超时，同分支的新 run 会取消过期的旧 run；只有前三类测试全部成功后，`package` 才构建并上传成品，避免发布已知失败的构建。
+- 成品 artifact 名为 `vanora-browser-extensions-<版本>-unsigned-<12位commit>`，内含 `vanora-chromium.zip`、`vanora-edge.zip`、`vanora-firefox.xpi`、`BUILDINFO.json` 和 `SHA256SUMS`。CI 会实际检查压缩包 CRC、清单版本和必需入口；`BUILDINFO.json` 记录完整 commit、workflow run URL、run attempt 和 `unsigned: true`。这些包未签名，CI 不执行签名或商店上架。
+- 在对应 Actions run 的 **Artifacts** 部分下载并解压后，可直接运行 `sha256sum -c SHA256SUMS` 验证下载完整性，并通过 `BUILDINFO.json` 追溯源码与 CI run。浏览器仍按上方的开发者模式或临时加载流程使用。
 
 ## 目录结构
 

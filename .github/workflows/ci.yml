@@ -8,10 +8,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   bridge:
     name: bridge (python ${{ matrix.python }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -27,6 +32,7 @@ jobs:
   extension:
     name: extension (node 22)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -63,3 +69,87 @@ jobs:
           firefox --version
       - name: Smoke test loaded extensions
         run: python tests/smoke.py chromium firefox --idle 12
+
+  package:
+    name: package (unsigned artifacts)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [bridge, extension, e2e]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build extension packages
+        run: python build.py
+      - name: Verify and describe artifacts
+        id: meta
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          from zipfile import ZipFile
+
+          root = Path("dist")
+          version = json.loads(Path("manifests/base.json").read_text("utf-8"))["version"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+              raise SystemExit(f"Invalid manifest version: {version!r}")
+          expected = (
+              ("vanora-chromium.zip", "chromium"),
+              ("vanora-edge.zip", "edge"),
+              ("vanora-firefox.xpi", "firefox"),
+          )
+          manifests = {}
+          for filename, target in expected:
+              path = root / filename
+              if not path.is_file():
+                  raise SystemExit(f"Missing artifact: {path}")
+              with ZipFile(path) as bundle:
+                  bad = bundle.testzip()
+                  if bad is not None:
+                      raise SystemExit(f"CRC failure in {filename}: {bad}")
+                  required = {"manifest.json", "background.js", "popup.html", "popup.js", "LICENSE"}
+                  missing = required - set(bundle.namelist())
+                  if missing:
+                      raise SystemExit(f"{filename} is missing entries: {sorted(missing)}")
+                  manifest = json.loads(bundle.read("manifest.json"))
+                  if manifest.get("version") != version:
+                      raise SystemExit(f"{filename} has the wrong manifest version")
+                  manifests[target] = manifest
+          if manifests["chromium"] != manifests["edge"]:
+              raise SystemExit("Chromium and Edge manifests differ")
+
+          commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          run_url = (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+                     f"/actions/runs/{os.environ['GITHUB_RUN_ID']}")
+          info = {
+              "name": "vanora-browser-extensions",
+              "version": version,
+              "commit": commit,
+              "unsigned": True,
+              "targets": [target for _, target in expected],
+              "files": [filename for filename, _ in expected],
+              "workflow_run": run_url,
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+          }
+          (root / "BUILDINFO.json").write_text(
+              json.dumps(info, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\nshort_sha={commit[:12]}\n")
+          print(f"Verified three artifacts for {version} at {commit[:12]}")
+          PY
+          (cd dist && sha256sum vanora-chromium.zip vanora-edge.zip vanora-firefox.xpi BUILDINFO.json > SHA256SUMS)
+      - name: Upload unsigned extension packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: vanora-browser-extensions-${{ steps.meta.outputs.version }}-unsigned-${{ steps.meta.outputs.short_sha }}
+          path: |
+            dist/vanora-chromium.zip
+            dist/vanora-edge.zip
+            dist/vanora-firefox.xpi
+            dist/BUILDINFO.json
+            dist/SHA256SUMS
+          if-no-files-found: error
